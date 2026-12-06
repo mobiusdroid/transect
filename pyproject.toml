@@ -1,0 +1,48 @@
+[project]
+name = "transect"
+version = "0.1.0.dev0"
+description = "Transect is a REST API-driven host monitoring framework. You add hosts and assign checks to them through the API, and a daemon runs those checks on a schedule. Check modules are pluggable and return JSON results."
+readme = "README.md"
+authors = [
+    { name = "mobiusdroid", email = "mobiusdroid@earth" }
+]
+requires-python = ">=3.15"
+dependencies = [
+    "alembic>=1.20.1",
+    "fastapi[standard]>=0.162.0",
+    "psycopg[binary]>=3.3.8",
+    "pydantic>=2.14.1",
+    "pydantic-settings>=2.16.2",
+    "sqlalchemy>=2.1.6",
+]
+
+[project.scripts]
+transect = "transect.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.1,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pip-audit>=2.10.1",
+    "ruff>=0.17.4",
+]
+
+[tool.ruff]
+extend-exclude = ["src/transect/migrations/versions"]  # generated, and shouldn't change once applied
+
+[tool.ruff.lint]
+ignore = [
+    "B008",  # FastAPI's Depends() in argument defaults is intended
+    "D107",  # __init__ arguments are described in the class docstring
+]
+extend-select = ["D"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["D"]
+"src/transect/migrations/**" = ["D"]  # Alembic boilerplate

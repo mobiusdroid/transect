@@ -1,0 +1,21 @@
+title = "transect"
+
+# keep all of gitleaks' default rules
+[extend]
+useDefault = true
+
+# Real Transect API keys: tsk_<key_id>_<secret>, where the secret is always 43 URL-safe characters
+# (secrets.token_urlsafe(32), see src/transect/auth.py). This catches a leaked key anywhere, tests included.
+[[rules]]
+id = "transect-api-key"
+description = "Transect API key"
+regex = '''\btsk_\d+_[A-Za-z0-9_-]{43}'''
+keywords = ["tsk_"]
+
+# Short fake tokens like tsk_12_aB3-x_Y9, used by the tests for redaction and auth. The token must end
+# within 20 characters (followed by a non-token character or the end), so a real key's 43-character
+# secret never matches and is still reported by the rule above. Not ^...$ anchors: this gitleaks
+# version doesn't match allowlist patterns against the bare secret, so anchors never match.
+[allowlist]
+description = "fake Transect tokens in tests"
+regexes = ['''tsk_\d+_[A-Za-z0-9_-]{0,20}(?:[^A-Za-z0-9_-]|$)''']

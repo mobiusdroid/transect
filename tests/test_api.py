@@ -1,0 +1,452 @@
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import BaseModel
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+
+from transect.api import app, get_db
+from transect.auth import create_api_key, record_use
+from transect.checks import REGISTRY
+from transect.checks.base import Check, CheckResult
+from transect.db import ApiKey, Host, HostCheck, SavedResult
+
+HTTPS = {"config": {"scheme": "https"}}  # smallest valid status_code body
+
+@pytest.fixture
+def anon_client(db):
+    """A client that sends no API key."""
+    def override_get_db():
+        with db() as session:
+            yield session
+    app.dependency_overrides[get_db] = override_get_db
+    yield TestClient(app)
+    app.dependency_overrides.clear()
+
+@pytest.fixture
+def token(db):
+    with db() as session:
+        return create_api_key(session, "tests")[1]
+
+@pytest.fixture
+def client(anon_client, token):
+    """A client that sends a valid API key with every request."""
+    anon_client.headers["Authorization"] = f"Bearer {token}"
+    return anon_client
+
+@pytest.fixture
+def host_id(client):
+    return client.post("/api/hosts", json={"host": "example.com"}).json()["id"]
+
+@pytest.mark.parametrize("host, stored", [
+    ("example.com", "example.com"),
+    ("WWW.Example.COM.", "www.example.com"),  # case and trailing dot normalized
+    ("localhost", "localhost"),
+    ("bücher.example", "bücher.example"),
+    ("192.0.2.1", "192.0.2.1"),
+    ("2001:DB8:0:0::1", "2001:db8::1"),
+    ("[::1]", "::1"),
+])
+def test_create_host_accepts_dns_names_and_ips(client, host, stored):
+    r = client.post("/api/hosts", json={"host": host})
+    assert r.status_code == 201
+    assert r.json()["host"] == stored
+
+@pytest.mark.parametrize("host, reason", [
+    ("https://example.com", "not a URL"),
+    ("example.com/health", "not a URL"),
+    ("user@example.com", "not a URL"),
+    ("example.com:443", "without a port"),
+    ("-bad.example", "not a valid DNS name"),
+    ("a..example", "not a valid DNS name"),
+    ("under_score.example", "not a valid DNS name"),
+    ("", "not a valid DNS name"),
+])
+def test_create_host_rejects_urls_and_invalid_names(client, host, reason):
+    r = client.post("/api/hosts", json={"host": host})
+    assert r.status_code == 422
+    assert reason in r.json()["detail"][0]["msg"]
+
+def test_create_host_rejects_duplicate_until_deleted(client, host_id):
+    r = client.post("/api/hosts", json={"host": "EXAMPLE.com"})
+    assert r.status_code == 409
+    assert r.json()["detail"] == f"Host already exists with id {host_id}"
+    client.delete(f"/api/hosts/{host_id}")
+    assert client.post("/api/hosts", json={"host": "example.com"}).status_code == 201
+
+def test_database_rejects_duplicate_active_hosts(db):
+    with db() as session:
+        session.add_all([Host(host="a.example", deleted_at=func.now()), Host(host="a.example")])
+        session.commit()  # a deleted duplicate is fine
+        session.add(Host(host="a.example"))
+        with pytest.raises(IntegrityError):
+            session.commit()
+
+def test_list_available_checks(client):
+    checks = {c["name"]: c for c in client.get("/api/checks").json()}
+    status_code = checks["status_code"]
+    assert status_code["default_interval"] == 60
+    assert {"scheme", "port", "path", "timeout"} <= set(status_code["config_schema"]["properties"])
+    assert status_code["config_schema"]["anyOf"] == [{"required": ["scheme"]}, {"required": ["port"]}]
+    assert status_code["config_schema"]["additionalProperties"] is False
+
+def test_put_creates_then_replaces(client, host_id):
+    r = client.put(f"/api/hosts/{host_id}/checks/status_code", json=HTTPS)
+    assert r.status_code == 201
+    body = r.json()
+    assert body["check_name"] == "status_code"
+    assert body["interval_seconds"] == 60  # the check's default_interval
+    assert body["config"] == {  # stored with defaults filled in
+        "scheme": "https", "port": None, "path": "/", "timeout": 10.0, "follow_redirects": True,
+    }
+    assert body["available"] is True
+
+    r = client.put(f"/api/hosts/{host_id}/checks/status_code",
+                   json={"interval_seconds": 300, "config": {"port": 80, "path": "/health", "timeout": 2}})
+    assert r.status_code == 200
+    assert r.json()["interval_seconds"] == 300
+    assert r.json()["config"] == {
+        "scheme": "http", "port": 80, "path": "/health", "timeout": 2.0, "follow_redirects": True,
+    }
+
+def test_get_lists_checks(client, host_id):
+    assert client.get(f"/api/hosts/{host_id}/checks").json() == []
+    client.put(f"/api/hosts/{host_id}/checks/status_code", json=HTTPS)
+    assert [c["check_name"] for c in client.get(f"/api/hosts/{host_id}/checks").json()] == ["status_code"]
+
+def test_get_one_check(client, host_id):
+    put = client.put(f"/api/hosts/{host_id}/checks/status_code", json={"interval_seconds": 300, **HTTPS}).json()
+    r = client.get(f"/api/hosts/{host_id}/checks/status_code")
+    assert r.status_code == 200
+    assert r.json() == put
+
+def test_get_one_check_not_configured_or_deleted(client, host_id):
+    url = f"/api/hosts/{host_id}/checks/status_code"
+    assert client.get(url).status_code == 404
+    client.put(url, json=HTTPS)
+    client.delete(url)
+    r = client.get(url)
+    assert r.status_code == 404
+    assert r.json()["detail"] == "Check not found for this host"
+
+def test_ports_check_is_configured_through_the_generic_route(client, host_id):
+    url = f"/api/hosts/{host_id}/checks/ports"
+    assert client.put(url, json={"config": {"ports": [443, 22, 443]}}).status_code == 201
+    assert client.get(url).json()["config"] == {"ports": [22, 443], "timeout": 3.0}
+    assert client.put(url, json={"config": {"ports": []}}).status_code == 422
+
+def test_delete_then_put_restores(client, host_id):
+    client.put(f"/api/hosts/{host_id}/checks/status_code", json={"interval_seconds": 300, **HTTPS})
+    assert client.delete(f"/api/hosts/{host_id}/checks/status_code").status_code == 204
+    assert client.get(f"/api/hosts/{host_id}/checks").json() == []
+    assert client.delete(f"/api/hosts/{host_id}/checks/status_code").status_code == 404
+
+    r = client.put(f"/api/hosts/{host_id}/checks/status_code", json=HTTPS)
+    assert r.status_code == 201  # restoring a deleted check counts as creating it
+    assert r.json()["interval_seconds"] == 60  # replaced, not merged with the old settings
+
+@pytest.mark.parametrize("body, loc", [
+    ({"config": {"scheme": "https", "timeout": "soon"}}, ["body", "config", "timeout"]),
+    ({"config": {"scheme": "https", "timout": 2}}, ["body", "config", "timout"]),  # typo in a key
+    ({"interval_seconds": 0, **HTTPS}, ["body", "interval_seconds"]),
+    ({}, ["body", "config"]),  # status_code needs a scheme or a port
+    ({"config": {"port": 8080}}, ["body", "config"]),  # port 8080 doesn't imply a scheme
+], ids=["wrong-type", "unknown-key", "zero-interval", "no-scheme-or-port", "port-without-scheme"])
+def test_put_rejects_invalid_body(client, host_id, body, loc):
+    r = client.put(f"/api/hosts/{host_id}/checks/status_code", json=body)
+    assert r.status_code == 422
+    assert r.json()["detail"][0]["loc"] == loc
+
+def test_put_unknown_check(client, host_id):
+    r = client.put(f"/api/hosts/{host_id}/checks/nope", json={})
+    assert r.status_code == 404
+    assert r.json()["detail"] == "Unknown check: nope"
+
+@pytest.mark.parametrize("method", ["get", "get_one", "put", "delete"])
+def test_missing_or_deleted_host(client, host_id, method):
+    paths = {"get": "/api/hosts/{}/checks", "get_one": "/api/hosts/{}/checks/status_code",
+             "put": "/api/hosts/{}/checks/status_code", "delete": "/api/hosts/{}/checks/status_code"}
+    kwargs = {"json": HTTPS} if method == "put" else {}
+    call = getattr(client, method.removesuffix("_one"))
+    assert call(paths[method].format(999), **kwargs).status_code == 404
+    client.delete(f"/api/hosts/{host_id}")
+    assert call(paths[method].format(host_id), **kwargs).status_code == 404
+
+def test_check_whose_module_was_removed(client, db, host_id):
+    with db() as session:
+        session.add(HostCheck(host_id=host_id, check_name="removed_check", config={}, interval_seconds=60))
+        session.commit()
+    [check] = client.get(f"/api/hosts/{host_id}/checks").json()
+    assert check["available"] is False
+    assert client.get(f"/api/hosts/{host_id}/checks/removed_check").json()["available"] is False
+    assert client.put(f"/api/hosts/{host_id}/checks/removed_check", json={}).status_code == 404
+    assert client.delete(f"/api/hosts/{host_id}/checks/removed_check").status_code == 204  # can still clean it up
+
+class _EchoConfig(BaseModel):
+    greeting: str = "hi"
+
+class _EchoCheck(Check):
+    name = "api_echo_check"
+    Config = _EchoConfig
+
+    async def run(self, host, config):
+        return CheckResult(results={"host": host, "greeting": config.greeting})
+
+class _FailingCheck(Check):
+    name = "api_failing_check"
+    Config = _EchoConfig
+
+    async def run(self, host, config):
+        raise ConnectionError("refused")
+
+def test_run_host_checks(client, db, host_id, monkeypatch):
+    monkeypatch.setitem(REGISTRY, _EchoCheck.name, _EchoCheck)
+    monkeypatch.setitem(REGISTRY, _FailingCheck.name, _FailingCheck)
+    with db() as session:
+        session.add_all([
+            HostCheck(host_id=host_id, check_name=_EchoCheck.name, config={"greeting": "hello"}, interval_seconds=60),
+            HostCheck(host_id=host_id, check_name=_FailingCheck.name, config={}, interval_seconds=60),
+            HostCheck(host_id=host_id, check_name="removed_check", config={}, interval_seconds=60),
+        ])
+        session.commit()
+    r = client.post(f"/api/hosts/{host_id}/run")
+    assert r.status_code == 200
+    runs = {run["check_name"]: run for run in r.json()}
+    assert set(runs) == {_EchoCheck.name, _FailingCheck.name, "removed_check"}
+    assert runs[_EchoCheck.name]["results"] == {"host": "example.com", "greeting": "hello"}
+    assert runs[_EchoCheck.name]["error"] is None
+    assert runs[_FailingCheck.name]["error"]
+    assert runs["removed_check"]["error"]
+    assert all(run["host_id"] == host_id and run["host"] == "example.com" for run in runs.values())
+    with db() as session:  # results of a manual run are returned, never saved, whatever TRANSECT_SAVE_RESULTS is
+        assert session.scalar(select(func.count()).select_from(SavedResult)) == 0
+
+def test_run_host_checks_with_no_checks(client, host_id):
+    assert client.post(f"/api/hosts/{host_id}/run").json() == []
+
+def test_run_missing_or_deleted_host(client, host_id):
+    assert client.post("/api/hosts/999/run").status_code == 404
+    client.delete(f"/api/hosts/{host_id}")
+    assert client.post(f"/api/hosts/{host_id}/run").status_code == 404
+
+T0 = datetime(2026, 11, 10, 4, 0, tzinfo=UTC)
+
+def save_results(db, host_id, *rows):
+    """Save results as the daemon would; each row is (check_name, minutes after T0)."""
+    with db() as session:
+        session.add_all([SavedResult(host_id=host_id, check_name=name, started_at=T0 + timedelta(minutes=m),
+                                     duration_ms=1.5, results={"n": m}) for name, m in rows])
+        session.commit()
+
+def minutes(response):
+    return [run["results"]["n"] for run in response.json()]
+
+@pytest.fixture
+def results_host(client, db, host_id):
+    """A host with 'a' results at minutes 0-4 and 'b' results at minutes 0 and 2."""
+    save_results(db, host_id, *[("a", m) for m in range(5)], ("b", 0), ("b", 2))
+    return host_id
+
+def test_host_results_newest_first(client, results_host):
+    r = client.get(f"/api/hosts/{results_host}/results")
+    assert r.status_code == 200
+    assert [(run["check_name"], run["results"]["n"]) for run in r.json()] == [
+        ("a", 4), ("a", 3), ("b", 2), ("a", 2), ("a", 1), ("b", 0), ("a", 0)]
+    run = r.json()[0]
+    assert run == {"host_id": results_host, "host": "example.com", "check_name": "a",
+                   "started_at": "2026-11-10T04:04:00Z", "duration_ms": 1.5, "results": {"n": 4}, "error": None}
+
+@pytest.mark.parametrize("query, expected", [
+    ("", [4, 3, 2, 1, 0]),
+    ("?limit=2", [4, 3]),
+    ("?start_at=2026-11-10T04:02:00Z", [2, 3, 4]),  # start_at is inclusive, and returns oldest first
+    ("?start_at=2026-11-10T04:01:00Z&limit=2", [1, 2]),
+    ("?end_at=2026-11-10T04:02:00Z", [1, 0]),  # end_at is exclusive
+    ("?start_at=2026-11-10T04:01:00Z&end_at=2026-11-10T04:04:00Z", [1, 2, 3]),
+    ("?start_at=2026-11-10T04:01:00Z&end_at=2026-11-10T04:04:00Z&limit=2", [1, 2]),
+    ("?start_at=2026-11-10&end_at=2026-11-11", [0, 1, 2, 3, 4]),  # a whole day
+    ("?start_at=2026-11-11", []),
+])
+def test_check_results_filtering(client, results_host, query, expected):
+    r = client.get(f"/api/hosts/{results_host}/checks/a/results{query}")
+    assert r.status_code == 200
+    assert minutes(r) == expected
+
+@pytest.mark.parametrize("start_at", [
+    "2026-11-10T04:02",  # no timezone: UTC
+    "2026-11-10 04:02:00",
+    "2026-11-10T04:02:00Z",
+    "2026-11-10T04:02:00.000000Z",
+    "2026-11-10T06:02:00%2B02:00",
+    "2026-11-09T23:02:00-05:00",
+])
+def test_time_formats_mean_the_same_instant(client, results_host, start_at):
+    r = client.get(f"/api/hosts/{results_host}/checks/a/results?start_at={start_at}")
+    assert r.status_code == 200
+    assert minutes(r) == [2, 3, 4]
+
+@pytest.mark.parametrize("query, loc", [
+    ("start_at=2026-11-10T06:02:00+02:00", ["query", "start_at"]),  # an unencoded + arrives as a space
+    ("start_at=yesterday", ["query", "start_at"]),
+    ("end_at=2026-11-10T04", ["query", "end_at"]),
+    ("limit=0", ["query", "limit"]),
+    ("limit=1001", ["query", "limit"]),
+    ("start_at=2026-11-11&end_at=2026-11-10", ["query", "end_at"]),
+    ("start_at=2026-11-10&end_at=2026-11-10", ["query", "end_at"]),  # an empty range
+])
+def test_results_reject_invalid_query(client, results_host, query, loc):
+    r = client.get(f"/api/hosts/{results_host}/results?{query}")
+    assert r.status_code == 422
+    assert r.json()["detail"][0]["loc"] == loc
+
+def test_results_at_the_same_time_are_ordered_by_check_name(client, results_host):
+    page = client.get(f"/api/hosts/{results_host}/results?start_at=2026-11-10T04:02:00Z&limit=1").json()
+    assert [run["check_name"] for run in page] == ["a"]  # a and b both ran at minute 2; a sorts first
+
+def test_results_of_a_deleted_or_unknown_check(client, db, results_host):
+    with db() as session:
+        session.add(HostCheck(host_id=results_host, check_name="a", config={}, interval_seconds=60))
+        session.commit()
+    assert client.delete(f"/api/hosts/{results_host}/checks/a").status_code == 204
+    assert minutes(client.get(f"/api/hosts/{results_host}/checks/a/results")) == [4, 3, 2, 1, 0]
+    assert client.get(f"/api/hosts/{results_host}/checks/nope/results").json() == []
+
+def test_results_are_per_host(client, db, results_host):
+    other = client.post("/api/hosts", json={"host": "other.example"}).json()["id"]
+    save_results(db, other, ("a", 9))
+    assert minutes(client.get(f"/api/hosts/{other}/results")) == [9]
+    assert 9 not in minutes(client.get(f"/api/hosts/{results_host}/results"))
+
+@pytest.mark.parametrize("path", ["/api/hosts/{}/results", "/api/hosts/{}/checks/a/results"])
+def test_results_of_missing_or_deleted_host(client, results_host, path):
+    assert client.get(path.format(999)).status_code == 404
+    client.delete(f"/api/hosts/{results_host}")
+    assert client.get(path.format(results_host)).status_code == 404
+
+@pytest.mark.parametrize("cls", REGISTRY.values(), ids=REGISTRY.keys())
+def test_check_has_a_valid_example(cls):
+    examples = cls.Config.model_json_schema().get("examples")
+    assert examples, f"{cls.__name__}.Config needs json_schema_extra={{'examples': [...]}}"
+    cls.Config.model_validate(examples[0], extra="forbid")
+
+def test_docs_show_a_curl_command_for_every_endpoint(client):
+    for path, operations in client.get("/openapi.json").json()["paths"].items():
+        for method, operation in operations.items():
+            assert f"curl -X {method.upper()} http://127.0.0.1:8000" in operation["description"], path
+
+def test_docs_show_the_example_body_for_creating_a_host(client):
+    operation = client.get("/openapi.json").json()["paths"]["/api/hosts"]["post"]
+    assert """-d '{"host": "example.com"}'""" in operation["description"]
+
+def test_docs_show_a_put_example_for_every_installed_check(client):
+    path = "/api/hosts/{host_id}/checks/{check_name}"
+    operation = client.get("/openapi.json").json()["paths"][path]["put"]
+    examples = operation["requestBody"]["content"]["application/json"]["examples"]
+    assert set(examples) == set(REGISTRY)
+    for name, example in examples.items():
+        assert f"/api/hosts/{{host_id}}/checks/{name} " in operation["description"]
+        assert example["value"]["interval_seconds"] == REGISTRY[name].default_interval
+
+def test_put_examples_are_accepted_by_the_api(client, host_id):
+    examples = client.get("/openapi.json").json()["paths"]["/api/hosts/{host_id}/checks/{check_name}"]["put"]
+    for name, example in examples["requestBody"]["content"]["application/json"]["examples"].items():
+        assert client.put(f"/api/hosts/{host_id}/checks/{name}", json=example["value"]).status_code == 201
+
+def api_routes():
+    return [(method.upper(), path) for path, operations in app.openapi()["paths"].items()
+            if path.startswith("/api/") for method in operations]
+
+@pytest.mark.parametrize("method, path", api_routes())
+def test_every_api_route_requires_a_key(anon_client, method, path):
+    url = path.replace("{host_id}", "1").replace("{check_name}", "ports")
+    r = anon_client.request(method, url)
+    assert r.status_code == 401
+    assert r.headers["WWW-Authenticate"] == "Bearer"
+
+def test_root_is_public(anon_client):
+    assert anon_client.get("/").status_code == 200
+
+def test_valid_key_is_accepted(anon_client, token):
+    r = anon_client.get("/api/hosts", headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200
+
+@pytest.mark.parametrize("header", [
+    "Basic dXNlcjpwYXNz",          # wrong scheme
+    "Bearer not-a-transect-key",   # malformed
+    "Bearer tsk_x_secret",         # non-numeric key ID
+    "Bearer tsk_1_",               # no secret
+    "Bearer tsk_99_secret",        # unknown key ID
+])
+def test_bad_credentials_are_rejected(anon_client, token, header):
+    r = anon_client.get("/api/hosts", headers={"Authorization": header})
+    assert r.status_code == 401
+
+def test_wrong_secret_is_rejected(anon_client, token):
+    key_id = token.split("_")[1]
+    r = anon_client.get("/api/hosts", headers={"Authorization": f"Bearer tsk_{key_id}_wrong"})
+    assert r.status_code == 401
+
+def test_revoked_key_is_rejected(client, db):
+    with db() as session:
+        session.query(ApiKey).update({ApiKey.revoked_at: func.now()})
+        session.commit()
+    assert client.get("/api/hosts").status_code == 401
+
+def test_tokens_are_not_stored(db, token):
+    with db() as session:
+        key = session.query(ApiKey).one()
+    secret = token.split("_", 2)[2]
+    assert secret not in key.secret_hash
+    assert token.startswith(f"tsk_{key.id}_")
+
+def last_used_at(db):
+    with db() as session:
+        return session.query(ApiKey).one().last_used_at
+
+def set_last_used_at(db, value):
+    with db() as session:
+        session.query(ApiKey).update({ApiKey.last_used_at: value})
+        session.commit()
+
+def test_first_request_records_when_the_key_was_used(client, db):
+    assert last_used_at(db) is None
+    client.get("/api/hosts")
+    assert last_used_at(db) is not None
+
+def test_last_used_at_is_not_rewritten_within_a_minute(client, db):
+    recent = datetime.now(UTC) - timedelta(seconds=30)
+    set_last_used_at(db, recent)
+    client.get("/api/hosts")
+    assert last_used_at(db) == recent
+
+def test_last_used_at_is_updated_once_a_minute_old(client, db):
+    old = datetime.now(UTC) - timedelta(seconds=61)
+    set_last_used_at(db, old)
+    client.get("/api/hosts")
+    assert last_used_at(db) > old + timedelta(seconds=60)
+
+def test_last_used_at_update_skips_a_row_another_request_already_updated(db, token):
+    with db() as session:
+        key = session.query(ApiKey).one()  # loaded while last_used_at is still NULL
+        fresh = datetime.now(UTC) - timedelta(seconds=5)
+        set_last_used_at(db, fresh)  # another request records its use in the meantime
+        record_use(session, key)
+    assert last_used_at(db) == fresh
+
+def test_rejection_logs_the_key_id_but_not_the_secret(anon_client, token, caplog):
+    key_id = token.split("_")[1]
+    with caplog.at_level("WARNING", logger="transect.auth"):
+        anon_client.get("/api/hosts", headers={"Authorization": f"Bearer tsk_{key_id}_wrongsecret"})
+    (record,) = caplog.records
+    assert record.fields["key_id"] == int(key_id)
+    assert record.fields["reason"] == "wrong secret"
+    assert "wrongsecret" not in caplog.text and "wrongsecret" not in str(record.fields)
+
+def test_docs_send_the_key_only_where_needed(client):
+    paths = client.get("/openapi.json").json()["paths"]
+    assert "Authorization" not in paths["/"]["get"]["description"]
+    for path, operations in paths.items():
+        if path.startswith("/api/"):
+            for operation in operations.values():
+                assert 'Authorization: Bearer $TRANSECT_API_KEY' in operation["description"], path

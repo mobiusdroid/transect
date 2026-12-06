@@ -1,0 +1,22 @@
+# Development services. The password comes from .env (see .env.example); the port is only published on localhost.
+services:
+  db:
+    image: postgres:18
+    # prefix each log line with time, PID, and user@database, so errors from the tests (transect_test) stand out
+    command: ["postgres", "-c", "log_line_prefix=%m [%p] %q%u@%d "]
+    environment:
+      POSTGRES_USER: transect
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env, see .env.example}
+      POSTGRES_DB: transect
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql  # Postgres 18+ images keep data under a versioned subdirectory of this
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U transect -d transect"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+volumes:
+  pgdata:
