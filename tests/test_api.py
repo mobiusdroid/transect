@@ -1,16 +1,18 @@
+import logging
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from transect.api import app, get_db
 from transect.auth import create_api_key, record_use
 from transect.checks import REGISTRY
 from transect.checks.base import Check, CheckResult
 from transect.db import ApiKey, Host, HostCheck, SavedResult
+from transect.logs import RESULTS_LOGGER
 
 HTTPS = {"config": {"scheme": "https"}}  # smallest valid status_code body
 
@@ -86,7 +88,7 @@ def test_database_rejects_duplicate_active_hosts(db):
 def test_list_available_checks(client):
     checks = {c["name"]: c for c in client.get("/api/checks").json()}
     status_code = checks["status_code"]
-    assert status_code["default_interval"] == 60
+    assert set(status_code) == {"name", "config_schema"}
     assert {"scheme", "port", "path", "timeout"} <= set(status_code["config_schema"]["properties"])
     assert status_code["config_schema"]["anyOf"] == [{"required": ["scheme"]}, {"required": ["port"]}]
     assert status_code["config_schema"]["additionalProperties"] is False
@@ -96,16 +98,15 @@ def test_put_creates_then_replaces(client, host_id):
     assert r.status_code == 201
     body = r.json()
     assert body["check_name"] == "status_code"
-    assert body["interval_seconds"] == 60  # the check's default_interval
+    assert set(body) == {"check_name", "config", "created_at", "updated_at", "available"}
     assert body["config"] == {  # stored with defaults filled in
         "scheme": "https", "port": None, "path": "/", "timeout": 10.0, "follow_redirects": True,
     }
     assert body["available"] is True
 
     r = client.put(f"/api/hosts/{host_id}/checks/status_code",
-                   json={"interval_seconds": 300, "config": {"port": 80, "path": "/health", "timeout": 2}})
+                   json={"config": {"port": 80, "path": "/health", "timeout": 2}})
     assert r.status_code == 200
-    assert r.json()["interval_seconds"] == 300
     assert r.json()["config"] == {
         "scheme": "http", "port": 80, "path": "/health", "timeout": 2.0, "follow_redirects": True,
     }
@@ -116,7 +117,7 @@ def test_get_lists_checks(client, host_id):
     assert [c["check_name"] for c in client.get(f"/api/hosts/{host_id}/checks").json()] == ["status_code"]
 
 def test_get_one_check(client, host_id):
-    put = client.put(f"/api/hosts/{host_id}/checks/status_code", json={"interval_seconds": 300, **HTTPS}).json()
+    put = client.put(f"/api/hosts/{host_id}/checks/status_code", json=HTTPS).json()
     r = client.get(f"/api/hosts/{host_id}/checks/status_code")
     assert r.status_code == 200
     assert r.json() == put
@@ -137,22 +138,22 @@ def test_ports_check_is_configured_through_the_generic_route(client, host_id):
     assert client.put(url, json={"config": {"ports": []}}).status_code == 422
 
 def test_delete_then_put_restores(client, host_id):
-    client.put(f"/api/hosts/{host_id}/checks/status_code", json={"interval_seconds": 300, **HTTPS})
+    client.put(f"/api/hosts/{host_id}/checks/status_code", json={"config": {"scheme": "https", "path": "/old"}})
     assert client.delete(f"/api/hosts/{host_id}/checks/status_code").status_code == 204
     assert client.get(f"/api/hosts/{host_id}/checks").json() == []
     assert client.delete(f"/api/hosts/{host_id}/checks/status_code").status_code == 404
 
     r = client.put(f"/api/hosts/{host_id}/checks/status_code", json=HTTPS)
     assert r.status_code == 201  # restoring a deleted check counts as creating it
-    assert r.json()["interval_seconds"] == 60  # replaced, not merged with the old settings
+    assert r.json()["config"]["path"] == "/"  # replaced, not merged with the old settings
 
 @pytest.mark.parametrize("body, loc", [
     ({"config": {"scheme": "https", "timeout": "soon"}}, ["body", "config", "timeout"]),
     ({"config": {"scheme": "https", "timout": 2}}, ["body", "config", "timout"]),  # typo in a key
-    ({"interval_seconds": 0, **HTTPS}, ["body", "interval_seconds"]),
+    ({"interval_seconds": 60, **HTTPS}, ["body", "interval_seconds"]),  # removed; rejected, not ignored
     ({}, ["body", "config"]),  # status_code needs a scheme or a port
     ({"config": {"port": 8080}}, ["body", "config"]),  # port 8080 doesn't imply a scheme
-], ids=["wrong-type", "unknown-key", "zero-interval", "no-scheme-or-port", "port-without-scheme"])
+], ids=["wrong-type", "unknown-key", "removed-interval", "no-scheme-or-port", "port-without-scheme"])
 def test_put_rejects_invalid_body(client, host_id, body, loc):
     r = client.put(f"/api/hosts/{host_id}/checks/status_code", json=body)
     assert r.status_code == 422
@@ -175,7 +176,7 @@ def test_missing_or_deleted_host(client, host_id, method):
 
 def test_check_whose_module_was_removed(client, db, host_id):
     with db() as session:
-        session.add(HostCheck(host_id=host_id, check_name="removed_check", config={}, interval_seconds=60))
+        session.add(HostCheck(host_id=host_id, check_name="removed_check", config={}))
         session.commit()
     [check] = client.get(f"/api/hosts/{host_id}/checks").json()
     assert check["available"] is False
@@ -205,9 +206,9 @@ def test_run_host_checks(client, db, host_id, monkeypatch):
     monkeypatch.setitem(REGISTRY, _FailingCheck.name, _FailingCheck)
     with db() as session:
         session.add_all([
-            HostCheck(host_id=host_id, check_name=_EchoCheck.name, config={"greeting": "hello"}, interval_seconds=60),
-            HostCheck(host_id=host_id, check_name=_FailingCheck.name, config={}, interval_seconds=60),
-            HostCheck(host_id=host_id, check_name="removed_check", config={}, interval_seconds=60),
+            HostCheck(host_id=host_id, check_name=_EchoCheck.name, config={"greeting": "hello"}),
+            HostCheck(host_id=host_id, check_name=_FailingCheck.name, config={}),
+            HostCheck(host_id=host_id, check_name="removed_check", config={}),
         ])
         session.commit()
     r = client.post(f"/api/hosts/{host_id}/run")
@@ -219,21 +220,108 @@ def test_run_host_checks(client, db, host_id, monkeypatch):
     assert runs[_FailingCheck.name]["error"]
     assert runs["removed_check"]["error"]
     assert all(run["host_id"] == host_id and run["host"] == "example.com" for run in runs.values())
-    with db() as session:  # results of a manual run are returned, never saved, whatever TRANSECT_SAVE_RESULTS is
-        assert session.scalar(select(func.count()).select_from(SavedResult)) == 0
+    # every run is saved, failures included, and reads back as it was returned
+    assert sorted(client.get(f"/api/hosts/{host_id}/results").json(), key=lambda run: run["check_name"]) == [
+        runs[name] for name in sorted(runs)]
 
-def test_run_host_checks_with_no_checks(client, host_id):
+def test_run_host_checks_with_no_checks(client, db, host_id):
     assert client.post(f"/api/hosts/{host_id}/run").json() == []
+    assert saved_count(db) == 0
 
 def test_run_missing_or_deleted_host(client, host_id):
     assert client.post("/api/hosts/999/run").status_code == 404
     client.delete(f"/api/hosts/{host_id}")
     assert client.post(f"/api/hosts/{host_id}/run").status_code == 404
 
+def saved_count(db):
+    with db() as session:
+        return session.scalar(select(func.count()).select_from(SavedResult))
+
+@pytest.fixture
+def echo_host(client, db, host_id, monkeypatch):
+    """A host with _EchoCheck and _FailingCheck configured."""
+    monkeypatch.setitem(REGISTRY, _EchoCheck.name, _EchoCheck)
+    monkeypatch.setitem(REGISTRY, _FailingCheck.name, _FailingCheck)
+    with db() as session:
+        session.add_all([
+            HostCheck(host_id=host_id, check_name=_EchoCheck.name, config={"greeting": "hello"}),
+            HostCheck(host_id=host_id, check_name=_FailingCheck.name, config={}),
+        ])
+        session.commit()
+    return host_id
+
+def test_run_one_check(client, echo_host):
+    r = client.post(f"/api/hosts/{echo_host}/checks/{_EchoCheck.name}/run")
+    assert r.status_code == 200
+    run = r.json()
+    assert (run["host_id"], run["host"], run["check_name"]) == (echo_host, "example.com", _EchoCheck.name)
+    assert (run["results"], run["error"]) == ({"host": "example.com", "greeting": "hello"}, None)
+    assert client.get(f"/api/hosts/{echo_host}/results").json() == [run]  # only this check ran
+
+def test_run_one_failing_check_is_saved(client, echo_host):
+    run = client.post(f"/api/hosts/{echo_host}/checks/{_FailingCheck.name}/run").json()
+    assert run["error"] == "ConnectionError: refused"
+    assert client.get(f"/api/hosts/{echo_host}/checks/{_FailingCheck.name}/results").json() == [run]
+
+def test_run_one_check_whose_module_was_removed(client, db, host_id):
+    with db() as session:
+        session.add(HostCheck(host_id=host_id, check_name="removed_check", config={}))
+        session.commit()
+    r = client.post(f"/api/hosts/{host_id}/checks/removed_check/run")
+    assert r.status_code == 200
+    assert r.json()["error"] == "no module in transect.checks provides this check"
+    assert saved_count(db) == 1
+
+def test_run_one_check_not_configured_or_deleted(client, db, echo_host):
+    assert client.post(f"/api/hosts/{echo_host}/checks/status_code/run").status_code == 404
+    client.delete(f"/api/hosts/{echo_host}/checks/{_EchoCheck.name}")
+    r = client.post(f"/api/hosts/{echo_host}/checks/{_EchoCheck.name}/run")
+    assert r.status_code == 404
+    assert r.json()["detail"] == "Check not found for this host"
+    assert saved_count(db) == 0
+
+def test_run_one_check_on_missing_or_deleted_host(client, echo_host):
+    assert client.post(f"/api/hosts/999/checks/{_EchoCheck.name}/run").status_code == 404
+    client.delete(f"/api/hosts/{echo_host}")
+    assert client.post(f"/api/hosts/{echo_host}/checks/{_EchoCheck.name}/run").status_code == 404
+
+def unreachable_database(db, runs):
+    raise OperationalError("insert", {}, ConnectionRefusedError("server down"))
+
+@pytest.mark.parametrize("path", ["/run", f"/checks/{_EchoCheck.name}/run"])
+def test_failed_save_is_a_503(client, db, echo_host, monkeypatch, caplog, path):
+    monkeypatch.setattr("transect.api.save_runs", unreachable_database)
+    r = client.post(f"/api/hosts/{echo_host}{path}")
+    assert r.status_code == 503
+    assert r.json() == {"detail": "Checks ran, but their results couldn't be saved"}
+    failure = next(rec for rec in caplog.records if rec.getMessage() == "saving results failed")
+    assert failure.fields["error"] == "ConnectionRefusedError: server down"
+
+def result_records(caplog):
+    return [rec for rec in caplog.records if rec.name == RESULTS_LOGGER]
+
+def test_results_are_not_logged_by_default(client, echo_host, caplog):
+    caplog.set_level(logging.CRITICAL + 1, logger=RESULTS_LOGGER)  # as setup_logging leaves it with results off
+    assert client.post(f"/api/hosts/{echo_host}/run").status_code == 200
+    assert result_records(caplog) == []
+
+def test_results_are_logged_when_on(client, echo_host, caplog):
+    caplog.set_level(logging.INFO, logger=RESULTS_LOGGER)
+    runs = client.post(f"/api/hosts/{echo_host}/run").json()
+    records = result_records(caplog)
+    assert [rec.getMessage() for rec in records] == ["check finished", "check failed"]
+    assert [rec.fields for rec in records] == runs  # the whole run, as returned
+
+def test_results_are_logged_even_when_saving_fails(client, echo_host, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=RESULTS_LOGGER)
+    monkeypatch.setattr("transect.api.save_runs", unreachable_database)
+    assert client.post(f"/api/hosts/{echo_host}/checks/{_EchoCheck.name}/run").status_code == 503
+    assert [rec.fields["check_name"] for rec in result_records(caplog)] == [_EchoCheck.name]
+
 T0 = datetime(2026, 11, 10, 4, 0, tzinfo=UTC)
 
 def save_results(db, host_id, *rows):
-    """Save results as the daemon would; each row is (check_name, minutes after T0)."""
+    """Save results directly; each row is (check_name, minutes after T0)."""
     with db() as session:
         session.add_all([SavedResult(host_id=host_id, check_name=name, started_at=T0 + timedelta(minutes=m),
                                      duration_ms=1.5, results={"n": m}) for name, m in rows])
@@ -306,7 +394,7 @@ def test_results_at_the_same_time_are_ordered_by_check_name(client, results_host
 
 def test_results_of_a_deleted_or_unknown_check(client, db, results_host):
     with db() as session:
-        session.add(HostCheck(host_id=results_host, check_name="a", config={}, interval_seconds=60))
+        session.add(HostCheck(host_id=results_host, check_name="a", config={}))
         session.commit()
     assert client.delete(f"/api/hosts/{results_host}/checks/a").status_code == 204
     assert minutes(client.get(f"/api/hosts/{results_host}/checks/a/results")) == [4, 3, 2, 1, 0]
@@ -346,7 +434,7 @@ def test_docs_show_a_put_example_for_every_installed_check(client):
     assert set(examples) == set(REGISTRY)
     for name, example in examples.items():
         assert f"/api/hosts/{{host_id}}/checks/{name} " in operation["description"]
-        assert example["value"]["interval_seconds"] == REGISTRY[name].default_interval
+        assert set(example["value"]) == {"config"}
 
 def test_put_examples_are_accepted_by_the_api(client, host_id):
     examples = client.get("/openapi.json").json()["paths"]["/api/hosts/{host_id}/checks/{check_name}"]["put"]

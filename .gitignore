@@ -3,3 +3,4 @@ __pycache__
 .env
 daemon_log.txt
 api_log.txt
+transect.log

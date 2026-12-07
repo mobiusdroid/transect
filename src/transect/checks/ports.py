@@ -1,6 +1,7 @@
 """The ports check: whether a host accepts TCP connections on each configured port."""
 import asyncio
 import contextlib
+import socket
 import time
 from typing import Annotated
 
@@ -21,12 +22,32 @@ class PortsConfig(BaseModel):
         """Store each port once, in order, however the client listed them."""
         return sorted(set(ports))
 
+async def connect(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Connect to the first of the host's addresses that accepts, trying them in order.
+
+    If none does, raise an ExceptionGroup with each address's error, as open_connection(all_errors=True)
+    does on the standard event loop. That keeps the reason for each address; otherwise a dual-stack
+    host hides "refused" in a generic OSError. all_errors itself can't be used: uvloop, which uvicorn
+    runs the API on when it's installed, rejects it with a TypeError.
+    """
+    loop = asyncio.get_running_loop()
+    addresses = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)  # a failed lookup raises gaierror
+    errors = []
+    for family, _, proto, _, sockaddr in addresses:
+        try:
+            return await asyncio.open_connection(sockaddr[0], port, family=family, proto=proto,
+                                                 flags=socket.AI_NUMERICHOST)  # already resolved
+        except OSError as e:
+            errors.append(e)
+    if not errors:  # getaddrinfo normally raises rather than return nothing
+        raise OSError(f"no addresses for {host}")
+    raise ExceptionGroup("create_connection failed", errors)
+
 async def probe(host: str, port: int, timeout: float) -> dict:
     """Try one TCP connection and describe the outcome. A failed DNS lookup is raised, since it isn't about this port."""
     started = time.perf_counter()
     try:
-        # all_errors keeps the reason for each address; otherwise a dual-stack host hides "refused" in a generic OSError
-        _, writer = await asyncio.wait_for(asyncio.open_connection(host, port, all_errors=True), timeout)
+        _, writer = await asyncio.wait_for(connect(host, port), timeout)
     except TimeoutError:
         return {"port": port, "open": False, "reason": "timeout"}
     except ExceptionGroup as group:

@@ -26,7 +26,6 @@ class Check(ABC):
     """
     name: ClassVar[str]
     Config: ClassVar[type[BaseModel]]
-    default_interval: ClassVar[int] = 60
 
     def __init_subclass__(cls, **kwargs):
         """Reject a subclass whose 'name' isn't a valid check name, as soon as the class is defined."""

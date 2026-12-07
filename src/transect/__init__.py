@@ -1,1 +1,1 @@
-"""Transect: monitors hosts with pluggable checks, run on a schedule by a daemon and managed through an HTTP API."""
+"""Transect: monitors hosts with pluggable checks, run, saved and managed through an HTTP API."""

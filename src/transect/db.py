@@ -6,7 +6,7 @@ from datetime import datetime
 from functools import cache
 from typing import ClassVar
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
+from pydantic import BaseModel, ConfigDict, computed_field, field_validator
 from sqlalchemy import (
     DateTime,
     Double,
@@ -78,7 +78,6 @@ class HostCheck(Base):
     host_id: Mapped[int] = mapped_column(ForeignKey("hosts.id"), primary_key=True)
     check_name: Mapped[str] = mapped_column(String(64), primary_key=True)
     config: Mapped[dict] = mapped_column(default=dict)
-    interval_seconds: Mapped[int]
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
     deleted_at: Mapped[datetime | None] = mapped_column(default=None) # soft delete
@@ -96,7 +95,7 @@ class ApiKey(Base):
 
 
 class SavedResult(Base):
-    """One check run saved by the daemon, when saving is on. Kept when its host or check is soft-deleted.
+    """One check run, saved by the API's run endpoints. Kept when its host or check is soft-deleted.
 
     The primary key starts with host_id, which also serves the foreign key's lookups and per-host queries, and it includes started_at, which time partitioning requires of every unique constraint.
     """
@@ -160,13 +159,13 @@ class HostResponse(HostBase):
 class CheckInfo(BaseModel):
     """An installed check module, as listed by GET /api/checks."""
     name: str
-    default_interval: int
     config_schema: dict
 
 
 class CheckPut(BaseModel):
     """Body for PUT /api/hosts/{host_id}/checks/{check_name}."""
-    interval_seconds: int | None = Field(default=None, gt=0)
+    # unknown keys are rejected, so a client still sending interval_seconds learns it's gone
+    model_config = ConfigDict(extra="forbid")
     config: dict = {}
 
 
@@ -174,7 +173,6 @@ class HostCheckResponse(BaseModel):
     """A check configured on a host, as returned by the API."""
     model_config = ConfigDict(from_attributes=True)
     check_name: str
-    interval_seconds: int
     config: dict
     created_at: datetime
     updated_at: datetime

@@ -1,6 +1,6 @@
 # transect
 
-Transect is a REST API-driven host monitoring framework. You add hosts and assign checks to them through the API, and a daemon runs those checks on a schedule. Check modules are pluggable and return JSON results.
+Transect is a REST API-driven host monitoring framework. You add hosts, assign checks to them, run the checks and read their saved results, all through the API. Check modules are pluggable and return JSON results.
 
 Included checks:
 
@@ -45,7 +45,7 @@ uv run transect migrate
 
 ## Database
 
-Transect stores its configuration in PostgreSQL, and check results too if you turn [saving](#results) on. It reads the connection URL from `TRANSECT_DATABASE_URL`, which is required:
+Transect stores its configuration and [check results](#results) in PostgreSQL. It reads the connection URL from `TRANSECT_DATABASE_URL`, which is required:
 
 ```bash
 export TRANSECT_DATABASE_URL=postgresql+psycopg://user:password@db.example.com:5432/transect
@@ -53,18 +53,18 @@ export TRANSECT_DATABASE_URL=postgresql+psycopg://user:password@db.example.com:5
 
 Transect also reads `TRANSECT_*` variables from a `.env` file in the current directory, so run `transect` commands from the project root when you use one. A variable set in the environment overrides `.env`. Without a URL, `transect` exits with a message saying what to set.
 
-The API, the daemon, and every `transect` command use the same URL, so set it wherever they run. In production, pass it the way your platform handles secrets, such as a systemd `EnvironmentFile` or a Docker or Kubernetes secret exposed as an environment variable. Transect works with self-hosted and managed Postgres; it needs no extensions.
+The API and every `transect` command use the same URL, so set it wherever they run. In production, pass it the way your platform handles secrets, such as a systemd `EnvironmentFile` or a Docker or Kubernetes secret exposed as an environment variable. Transect works with self-hosted and managed Postgres; it needs no extensions.
 
 ## Running Transect
 
-The API and the daemon are separate processes, so start each in its own terminal:
+Start the API:
 
 ```bash
-uv run transect api     # http://127.0.0.1:8000
-uv run transect daemon --log-console  # runs checks on schedule, printing each result
+uv run transect api                 # http://127.0.0.1:8000
+uv run transect api --log-results   # also log every check run, see Logging
 ```
 
-The daemon picks up host and check changes within 5 seconds, without a restart.
+Checks run only when the API is asked to run them, so to monitor on a schedule, call the [run endpoints](#running-checks) from cron, a systemd timer, CI or any other scheduler.
 
 List discovered check modules:
 
@@ -95,16 +95,20 @@ Swagger docs, with curl examples for every endpoint, are at `/docs`, such as htt
 
 ## Results
 
-The daemon logs every result to `--log-file`, or prints them with `--log-console` (see [Logging](#logging)). It can also save them to the database, in the `check_results` table. Saving is off by default; turn it on with either:
+### Running checks
+
+Run every check on a host at once, or just one of its checks:
 
 ```bash
-uv run transect daemon --save-results
-export TRANSECT_SAVE_RESULTS=true  # or set it in .env
+curl -X POST -H "Authorization: Bearer $TRANSECT_API_KEY" http://127.0.0.1:8000/api/hosts/1/run
+curl -X POST -H "Authorization: Bearer $TRANSECT_API_KEY" http://127.0.0.1:8000/api/hosts/1/checks/status_code/run
 ```
 
-It's all or nothing: every check on every host is saved. Results from `POST /api/hosts/{host_id}/run` are returned but never saved.
+Each run is returned and saved to the `check_results` table. A check that fails, or whose module was removed, still returns 200 with `error` set, and is saved too. A check that takes more than 15 seconds fails with a timeout, so a request returns within about 15 seconds however many checks the host has.
 
-The daemon saves results in batches, at least every 5 seconds. If the database is unreachable, it keeps up to 10,000 results in memory and retries; past that, it drops the oldest and logs how many. When the daemon is stopped, running checks get 5 seconds to finish, and their results are saved before it exits.
+If the results can't be saved, for example because the database is unreachable, the request returns 503 and nothing is saved, so your scheduler can retry. With [result logging](#logging) on, the results are logged before saving, so the log still has them.
+
+Transect doesn't stop a check from running twice at once, so if your scheduler can start a run before the previous one finishes, both are saved.
 
 ### Reading results
 
@@ -159,9 +163,9 @@ To page through more results than `limit`, pass the last result's `started_at` a
 
 ### Database size
 
-Saved results add up to `hosts × checks per host × 86,400 ÷ interval in seconds` rows a day. A row takes about 300 bytes, index included, for checks with small results such as the included ones.
+Saved results add up to `hosts × checks per host × 86,400 ÷ seconds between runs` rows a day. A row takes about 300 bytes, index included, for checks with small results such as the included ones.
 
-| Hosts | Checks each | Interval | Rows a day | Kept for 30 days |
+| Hosts | Checks each | Run every | Rows a day | Kept for 30 days |
 |---|---|---|---|---|
 | 100 | 2 | 60s | 288,000 | 8.6 million, about 3 GB |
 | 1,000 | 5 | 60s | 7.2 million | 216 million, about 65 GB |
@@ -175,7 +179,7 @@ uv run transect results prune           # older than TRANSECT_RESULTS_RETENTION_
 uv run transect results prune --days 7  # older than 7 days
 ```
 
-It deletes in batches of 5,000 rows, each in its own short transaction, so it doesn't hold up the daemon's inserts. Run it once a day with your scheduler, for example from cron:
+It deletes in batches of 5,000 rows, each in its own short transaction, so it doesn't hold up the API's inserts. Run it once a day with your scheduler, for example from cron:
 
 ```
 15 3 * * * cd /opt/transect && uv run transect results prune
@@ -199,16 +203,16 @@ Persistent=true
 WantedBy=timers.target
 ```
 
-Then `sudo systemctl enable --now transect-prune.timer`. Adjust the paths for your install, and run it as the same user, with the same database settings, as the daemon.
+Then `sudo systemctl enable --now transect-prune.timer`. Adjust the paths for your install, and run it as the same user, with the same database settings, as the API.
 
 Deleted rows don't shrink the table's files right away: Postgres's autovacuum frees the space, and new results reuse it.
 
 ## Logging
 
-Logs are JSON on stderr by default. Logging options go before the subcommand:
+Logs are JSON on stderr by default. Set the options with environment variables (or in `.env`), or on the command line, which overrides them. `--log-results` goes after `api`; the others go before the subcommand:
 
 ```bash
-uv run transect --log-level debug --log-format text --log-file daemon_log.txt daemon
+uv run transect --log-level debug --log-format text --log-file transect.log api --log-results
 ```
 
 | Option | Environment variable | Values | Default |
@@ -216,14 +220,25 @@ uv run transect --log-level debug --log-format text --log-file daemon_log.txt da
 | `--log-level` | `TRANSECT_LOG_LEVEL` | `debug`, `info`, `warning`, `error` | `info` |
 | `--log-format` | `TRANSECT_LOG_FORMAT` | `text`, `json` | `json` |
 | `--log-file` | `TRANSECT_LOG_FILE` | file path | stderr |
+| `--log-results` | `TRANSECT_LOG_RESULTS` | `true`, `false` | `false` |
 
-The daemon's check results are logged to `--log-file`, but not printed to stderr unless you pass `--log-console` to `daemon`. It combines with `--log-file` and `--save-results` in any combination:
+Invalid values stop Transect at startup with a message naming the variable.
 
-```bash
-uv run transect --log-file daemon_log.txt daemon --log-console --save-results
+### Check results
+
+With `--log-results`, every check run is logged too, as one entry per run, before it's saved. Results go where the other logs go, to `--log-file` or stderr, and are logged whatever `--log-level` is, since they're data rather than diagnostics. They're always JSON, even with `--log-format text`, which applies only to the other entries. Each result has `"logger": "transect.check_results"`, a `msg` of `check finished` or `check failed`, and the run's fields at the top level:
+
+```json
+{"ts": "2026-11-10T04:05:40.263433+00:00", "level": "info", "logger": "transect.check_results", "msg": "check finished", "host_id": 1, "host": "example.com", "check_name": "status_code", "started_at": "2026-11-10T04:05:40.012000Z", "duration_ms": 251.4, "results": {"status_code": 200}, "error": null}
 ```
 
-With `--log-file` and `--log-console` together, everything is written to the file, and only check results are printed too. Results are logged at `info`, so `--log-level warning` or above leaves them out everywhere.
+The logger name `transect.check_results` won't change, so it's safe to filter on. To send results to Loki, have your log shipper (such as [Grafana Alloy](https://grafana.com/docs/alloy/)) collect stderr or the log file, and select results in LogQL by the `logger` field:
+
+```logql
+{app="transect"} | json | logger="transect.check_results" | error != ""
+```
+
+Use only `check_name` as a Loki label, if any, and keep `host` and `host_id` in the JSON body: one label value per host makes many small streams, which Loki handles poorly.
 
 ## Upgrading
 
@@ -233,7 +248,7 @@ uv sync
 uv run transect migrate
 ```
 
-Then restart the API and daemon.
+Then restart the API.
 
 ## Development
 

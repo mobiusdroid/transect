@@ -1,18 +1,20 @@
-"""Logging setup: JSON or text formatting, API key redaction, and routing check results apart from other logs."""
+"""Logging setup: JSON or text formatting, API key redaction, and switching check result logging on or off."""
 import atexit
 import copy
 import json
 import logging
 import logging.handlers
-import os
 import pkgutil
 import queue
 import re
 from datetime import UTC, datetime
 from typing import override
 
-# the logger the daemon logs check results to; not transect.results, which is transect.results' own logger
-RESULTS_LOGGER = "transect.daemon.results"
+from transect.settings import Settings
+
+# the logger every check run is logged to when TRANSECT_LOG_RESULTS is on. Documented, since log shippers
+# such as Loki filter on it, so don't rename it. Not transect.results, which is transect.results' own logger.
+RESULTS_LOGGER = "transect.check_results"
 
 # an API key token, tsk_<key_id>_<secret>; see transect.auth
 _TOKEN = re.compile(r"\b(tsk_\d+_)[A-Za-z0-9_-]+")
@@ -74,34 +76,36 @@ class TextFormatter(logging.Formatter):
         return line
 
 
-def is_result(record: logging.LogRecord) -> bool:
-    """Whether 'record' is a check result logged by the daemon."""
-    return record.name == RESULTS_LOGGER or record.name.startswith(RESULTS_LOGGER + ".")
+class ResultsAsJsonFormatter(logging.Formatter):
+    """Format check results (the RESULTS_LOGGER logger) as JSON, and everything else with 'inner'.
+
+    Results are data for log shippers to parse, so they stay JSON even when the other logs are text.
+    """
+
+    def __init__(self, inner: logging.Formatter):
+        super().__init__()
+        self.inner = inner
+        self.json = JsonFormatter()
+
+    @override
+    def format(self, record: logging.LogRecord) -> str:
+        return (self.json if record.name == RESULTS_LOGGER else self.inner).format(record)
 
 
-def setup_logging(level: str = "info", file: str | None = None, fmt: str | None = None,
-                  console_results: bool = False) -> None:
+def setup_logging(level: str = "info", file: str | None = None, fmt: str = "json", results: bool = False) -> None:
     """Send transect.* logs to stderr or 'file'. Other libraries' warnings go to stderr, never to 'file'.
 
-    Check results (the RESULTS_LOGGER logger) go to 'file' if it's given, and to stderr only if
-    'console_results' is set; with neither, they're discarded.
+    Check results (the RESULTS_LOGGER logger) are logged only if 'results' is set, and then go wherever
+    the other transect.* logs go, whatever 'level' is: they're data, not diagnostics. They're always
+    JSON, whatever 'fmt' is.
 
     transect.* logs are written through a background thread so writes never block the event loop.
     """
-    fmt = fmt or "json"
-    handlers: list[logging.Handler] = []
-    if file:
-        handlers.append(logging.handlers.WatchedFileHandler(file))  # everything, results included
-    if not file or console_results:
-        console = logging.StreamHandler()
-        # without a file, stderr is the main log and takes everything but results, unless asked;
-        # with a file, stderr is only there for results
-        console.addFilter(lambda record: console_results if is_result(record) else not file)
-        handlers.append(console)
-    for handler in handlers:
-        handler.setFormatter(RedactingFormatter(JsonFormatter() if fmt == "json" else TextFormatter()))
+    handler = logging.handlers.WatchedFileHandler(file) if file else logging.StreamHandler()
+    handler.setFormatter(RedactingFormatter(JsonFormatter() if fmt == "json"
+                                            else ResultsAsJsonFormatter(TextFormatter())))
     q: queue.SimpleQueue = queue.SimpleQueue()
-    listener = logging.handlers.QueueListener(q, *handlers)
+    listener = logging.handlers.QueueListener(q, handler)
     listener.start()
     atexit.register(listener.stop)
 
@@ -109,6 +113,8 @@ def setup_logging(level: str = "info", file: str | None = None, fmt: str | None 
     app_log.setLevel(level.upper())
     app_log.handlers[:] = [logging.handlers.QueueHandler(q)]
     app_log.propagate = False  # keep transect.* out of the root handler below
+    # a level above CRITICAL turns results off; callers check isEnabledFor, so they don't build records for nothing
+    logging.getLogger(RESULTS_LOGGER).setLevel(logging.INFO if results else logging.CRITICAL + 1)
 
     other = logging.StreamHandler()
     other.setFormatter(RedactingFormatter(JsonFormatter() if fmt == "json"
@@ -118,21 +124,19 @@ def setup_logging(level: str = "info", file: str | None = None, fmt: str | None 
     root.handlers[:] = [other]
 
 
-def setup_logging_from_env(console_results: bool = False) -> None:
-    """Configure logging from TRANSECT_LOG_LEVEL, TRANSECT_LOG_FILE and TRANSECT_LOG_FORMAT."""
-    setup_logging(os.environ.get("TRANSECT_LOG_LEVEL", "info"),
-                  os.environ.get("TRANSECT_LOG_FILE"), os.environ.get("TRANSECT_LOG_FORMAT"),
-                  console_results)
+def setup_logging_from_settings(settings: Settings) -> None:
+    """Configure logging from TRANSECT_LOG_LEVEL, TRANSECT_LOG_FILE, TRANSECT_LOG_FORMAT and TRANSECT_LOG_RESULTS."""
+    setup_logging(settings.log_level, settings.log_file, settings.log_format, settings.log_results)
 
 
-def uvicorn_log_config() -> dict:
-    """Return uvicorn's default logging config, using JsonFormatter unless TRANSECT_LOG_FORMAT is text.
+def uvicorn_log_config(fmt: str = "json") -> dict:
+    """Return uvicorn's default logging config, using JsonFormatter unless 'fmt' is text.
 
     Every formatter is wrapped in RedactingFormatter, since the access log records request URLs.
     """
     from uvicorn.config import LOGGING_CONFIG
     config = copy.deepcopy(LOGGING_CONFIG)
-    if (os.environ.get("TRANSECT_LOG_FORMAT") or "json") == "json":
+    if fmt == "json":
         config["formatters"] = {name: {"()": "transect.logs.JsonFormatter"} for name in config["formatters"]}
     config["formatters"] = {name: {"()": "transect.logs.redacting_formatter", "inner": spec}
                             for name, spec in config["formatters"].items()}

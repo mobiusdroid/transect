@@ -1,13 +1,18 @@
 import asyncio
-import logging
 from datetime import datetime
 
 import pytest
 from pydantic import BaseModel, ValidationError
 
 from transect.checks.base import Check, CheckResult
-from transect.daemon import run_one
-from transect.runner import MAX_RESULT_BYTES, InvalidResult, _path, validate_result
+from transect.runner import (
+    MAX_RESULT_BYTES,
+    InvalidResult,
+    _path,
+    run_check,
+    run_configured_check,
+    validate_result,
+)
 
 
 def test_accepts_nested_json():
@@ -85,7 +90,11 @@ class _NotADictCheck(Check):
         return CheckResult(results="hello world!")  # fails inside run(), not in validate_result
 
 @pytest.mark.parametrize("check", [_BadCheck, _NotADictCheck], ids=["mutated", "built-in-run"])
-def test_run_one_turns_invalid_result_into_error(caplog, check):
-    caplog.set_level(logging.INFO)
-    asyncio.run(run_one(1, "example.com", check, {}))  # must not raise
-    assert caplog.records[-1].fields["error"].startswith("ValidationError")
+def test_run_check_turns_invalid_result_into_error(check):
+    run = asyncio.run(run_check(1, "example.com", check, {}))  # must not raise
+    assert run.error.startswith("ValidationError")
+
+def test_run_configured_check_reports_a_removed_module():
+    run = asyncio.run(run_configured_check(1, "example.com", "removed_check", {}))
+    assert (run.check_name, run.duration_ms, run.results) == ("removed_check", 0, {})
+    assert run.error == "no module in transect.checks provides this check"
