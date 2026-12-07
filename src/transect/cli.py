@@ -1,25 +1,18 @@
-"""The transect command line: runs the API or daemon, and manages migrations, API keys and saved results."""
+"""The transect command line: runs the API, and manages migrations, API keys and saved results."""
 import argparse
 import os
 import sys
 
-from transect.logs import setup_logging_from_env, uvicorn_log_config
+from transect.logs import uvicorn_log_config
 from transect.settings import ConfigError, get_settings
 
 
 def cmd_api(args: argparse.Namespace) -> None:
     """Serve the HTTP API with uvicorn."""
     import uvicorn
-    get_settings()  # fail now with a clear message, not on the first request
+    settings = get_settings()  # fail now with a clear message, not on the first request
     uvicorn.run("transect.api:app", host=args.host, port=args.port, reload=args.reload,
-                log_config=uvicorn_log_config())
-
-def cmd_daemon(args: argparse.Namespace) -> None:
-    """Run the check scheduler until interrupted."""
-    from transect import daemon
-    settings = get_settings()  # fail now, not on every tick: the daemon retries failed loads forever
-    setup_logging_from_env(console_results=args.log_console)
-    daemon.main(save_results=args.save_results or settings.save_results)
+                log_config=uvicorn_log_config(settings.log_format))
 
 def cmd_results_prune(args: argparse.Namespace) -> None:
     """Delete saved results older than the retention period."""
@@ -39,10 +32,10 @@ def cmd_migrate(args: argparse.Namespace) -> None:
     print(f"database migrated to {args.revision}")
 
 def cmd_checks(args: argparse.Namespace) -> None:
-    """Print each discovered check with its default interval and module."""
+    """Print each discovered check with its module."""
     from transect.checks import REGISTRY
     for name, cls in sorted(REGISTRY.items()):
-        print(f"{name:<10} every {cls.default_interval}s  ({cls.__module__})")
+        print(f"{name:<10} ({cls.__module__})")
 
 def positive_int(value: str) -> int:
     """Argparse type for a whole number above zero."""
@@ -100,7 +93,8 @@ def cmd_keys_revoke(args: argparse.Namespace) -> None:
 def main() -> None:
     """Parse the command line and run the chosen subcommand."""
     parser = argparse.ArgumentParser(prog="transect", description="host monitoring service")
-    parser.add_argument("--log-level", default="info", choices=["debug", "info", "warning", "error"])
+    # no defaults here, so an option left out doesn't override TRANSECT_LOG_* from the environment or .env
+    parser.add_argument("--log-level", choices=["debug", "info", "warning", "error"], help="default: info")
     parser.add_argument("--log-file", help="write logs to this file instead of stderr")
     parser.add_argument("--log-format", choices=["text", "json"], help="default: json")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -109,14 +103,9 @@ def main() -> None:
     api.add_argument("--host", default="127.0.0.1")
     api.add_argument("--port", type=int, default=8000)
     api.add_argument("--reload", action="store_true", help="restart on code changes (dev only)")
+    api.add_argument("--log-results", action="store_true",
+                     help="log every check run (or set TRANSECT_LOG_RESULTS=true)")
     api.set_defaults(func=cmd_api)
-
-    daemon = sub.add_parser("daemon", help="run the check scheduler")
-    daemon.add_argument("--save-results", action="store_true",
-                        help="save every result to the database (or set TRANSECT_SAVE_RESULTS=true)")
-    daemon.add_argument("--log-console", action="store_true",
-                        help="print check results to stderr (by default they're only logged to --log-file)")
-    daemon.set_defaults(func=cmd_daemon)
 
     results = sub.add_parser("results", help="manage saved check results")
     results_sub = results.add_subparsers(dest="results_command", required=True)
@@ -145,9 +134,13 @@ def main() -> None:
     revoke.set_defaults(func=cmd_keys_revoke)
 
     args = parser.parse_args()
+    # through the environment, which overrides .env and reaches the API's workers, where logging is set up;
+    # before anything calls get_settings, which caches what it reads
     for name in ("level", "file", "format"):
         if (value := getattr(args, f"log_{name}")) is not None:
             os.environ[f"TRANSECT_LOG_{name.upper()}"] = value
+    if getattr(args, "log_results", False):
+        os.environ["TRANSECT_LOG_RESULTS"] = "true"
     try:
         args.func(args)
     except ConfigError as e:

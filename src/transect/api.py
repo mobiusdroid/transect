@@ -1,6 +1,7 @@
-"""The HTTP API: manage hosts and their checks, run checks on demand, and read saved results."""
+"""The HTTP API: manage hosts and their checks, run checks and save their results, and read saved results."""
 import asyncio
 import json
+import logging
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated
@@ -18,7 +19,7 @@ from fastapi import (
 from fastapi.exceptions import RequestValidationError
 from pydantic import AfterValidator, ValidationError
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from transect.auth import require_api_key
@@ -34,16 +35,21 @@ from transect.db import (
     SavedResult,
     get_db,
 )
-from transect.logs import setup_logging_from_env
-from transect.runner import CheckRun, run_check
+from transect.logs import RESULTS_LOGGER, setup_logging_from_settings
+from transect.results import describe, save_runs
+from transect.runner import CheckRun, run_configured_check
 from transect.settings import get_settings
+
+log = logging.getLogger(__name__)
+result_log = logging.getLogger(RESULTS_LOGGER)  # its own logger, so results can be switched on and routed apart
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Configure logging and check required settings at startup."""
-    setup_logging_from_env()  # runs in each worker, whichever server started it
-    get_settings()  # refuse to start without TRANSECT_DATABASE_URL, rather than fail each request
+    """Check settings and configure logging at startup."""
+    # runs in each worker, whichever server started it. Refuses to start with missing or invalid settings,
+    # rather than failing each request.
+    setup_logging_from_settings(get_settings())
     yield
 
 app = FastAPI(lifespan=lifespan)
@@ -55,7 +61,6 @@ def check_examples() -> dict:
     """Build one request body example per installed check for the API docs, from each Config's schema."""
     return {
         name: {"summary": name, "value": {
-            "interval_seconds": cls.default_interval,
             "config": cls.Config.model_json_schema().get("examples", [{}])[0],
         }}
         for name, cls in sorted(REGISTRY.items())
@@ -74,6 +79,30 @@ def get_active_check(db: Session, host_id: int, check_name: str) -> HostCheck:
     if db_item is None or db_item.deleted_at is not None:
         raise HTTPException(status_code=404, detail="Check not found for this host")
     return db_item
+
+async def run_and_save(db: Session, host: Host, checks: list[HostCheck]) -> list[CheckRun]:
+    """Run checks on a host at once, log each result if TRANSECT_LOG_RESULTS is on, then save them all.
+
+    Results are logged before saving, so the log still has them if the save fails. A failed save is a 503.
+    """
+    host_id, host_name = host.id, host.host
+    configured = [(check.check_name, check.config) for check in checks]
+    # end the transaction, returning its connection to the pool while checks run (up to CHECK_TIMEOUT);
+    # this expires 'host' and 'checks', so only the copies above are used from here on
+    db.rollback()
+    runs = await asyncio.gather(*(run_configured_check(host_id, host_name, name, config)
+                                  for name, config in configured))
+    if result_log.isEnabledFor(logging.INFO):
+        for run in runs:
+            result_log.info("check failed" if run.error else "check finished",
+                            extra={"fields": run.model_dump(mode="json")})
+    try:
+        save_runs(db, runs)
+    except DBAPIError as e:
+        log.error("saving results failed", extra={"fields": {
+            "host_id": host_id, "results": len(runs), "error": describe(e)}})
+        raise HTTPException(status_code=503, detail="Checks ran, but their results couldn't be saved") from None
+    return runs
 
 def as_utc(value: datetime) -> datetime:
     """Treat a time given without a timezone as UTC."""
@@ -143,7 +172,7 @@ def get_checks():
     for name, cls in sorted(REGISTRY.items()):
         schema = cls.Config.model_json_schema()
         schema["additionalProperties"] = False
-        checks.append(CheckInfo(name=name, default_interval=cls.default_interval, config_schema=schema))
+        checks.append(CheckInfo(name=name, config_schema=schema))
     return checks
 
 @api.get("/hosts", response_model=list[HostResponse])
@@ -182,7 +211,7 @@ def get_host_results(host_id: int, params: Annotated[ResultsQuery, Depends()], d
 
     With no times given, returns the newest results, newest first. With start_at, returns results from that time on, oldest first; with end_at, results before that time, newest first. With both, returns results in that range, oldest first. limit caps the count either way.
 
-    Results are only saved when the daemon runs with saving on; otherwise this returns an empty list.
+    Results are saved by the run endpoints.
     """
     host = get_active_host(db, host_id)
     return query_results(db, host, params)
@@ -211,27 +240,30 @@ def get_host_check(host_id: int, check_name: str, db: Session = Depends(get_db))
     get_active_host(db, host_id)
     return get_active_check(db, host_id, check_name)
 
-@api.post("/hosts/{host_id}/run", response_model=list[CheckRun])
-async def run_host_checks(host_id: int, db: Session = Depends(get_db)):
-    """Run every check on a host once, right now, bypassing the daemon. Results are returned, never saved.
+RUN_RESPONSES = {503: {"description": "The checks ran, but their results couldn't be saved"}}
 
-    Failed checks still return 200, with 'error' set. Checks whose module was removed are included as errors.
+@api.post("/hosts/{host_id}/run", response_model=list[CheckRun], responses=RUN_RESPONSES)
+async def run_host_checks(host_id: int, db: Session = Depends(get_db)):
+    """Run every check on a host once, right now, at the same time, and save the results.
+
+    Failed checks still return 200, with 'error' set, and are saved too. Checks whose module was removed are included as errors. Returns 503 if the results couldn't be saved.
     """
     host = get_active_host(db, host_id)
     checks = db.query(HostCheck).filter(
         HostCheck.host_id == host_id, HostCheck.deleted_at.is_(None)
     ).order_by(HostCheck.check_name).all()
+    return await run_and_save(db, host, checks)
 
-    async def run(check: HostCheck) -> CheckRun:
-        """Run one check, or return an error result if its module is no longer installed."""
-        cls = REGISTRY.get(check.check_name)
-        if cls is None:
-            return CheckRun(host_id=host.id, host=host.host, check_name=check.check_name,
-                            started_at=datetime.now(UTC), duration_ms=0,
-                            error="no module in transect.checks provides this check")
-        return await run_check(host.id, host.host, cls, check.config)
+@api.post("/hosts/{host_id}/checks/{check_name}/run", response_model=CheckRun, responses=RUN_RESPONSES)
+async def run_host_check(host_id: int, check_name: str, db: Session = Depends(get_db)):
+    """Run one of a host's checks once, right now, and save the result.
 
-    return await asyncio.gather(*(run(check) for check in checks))
+    A failed check still returns 200, with 'error' set, and is saved too, as is a check whose module was removed. Returns 503 if the result couldn't be saved.
+    """
+    host = get_active_host(db, host_id)
+    check = get_active_check(db, host_id, check_name)
+    [run] = await run_and_save(db, host, [check])
+    return run
 
 @api.put("/hosts/{host_id}/checks/{check_name}", response_model=HostCheckResponse)
 def put_host_check(host_id: int, check_name: str, body: Annotated[CheckPut, Body(openapi_examples=check_examples())],
@@ -255,7 +287,6 @@ def put_host_check(host_id: int, check_name: str, body: Annotated[CheckPut, Body
         db_item = HostCheck(host_id=host_id, check_name=check_name)
         db.add(db_item)
     db_item.config = config.model_dump(mode="json")
-    db_item.interval_seconds = body.interval_seconds or cls.default_interval
     db_item.deleted_at = None
     db.commit()
     db.refresh(db_item)

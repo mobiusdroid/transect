@@ -11,7 +11,8 @@ URL = "postgresql+psycopg://transect:hunter2@db.example:5432/transect"
 def isolated(tmp_path, monkeypatch):
     """Run in an empty directory, so the project's .env isn't read, with the setting unset and no cached settings."""
     monkeypatch.chdir(tmp_path)
-    for name in ("TRANSECT_DATABASE_URL", "TRANSECT_SAVE_RESULTS", "TRANSECT_RESULTS_RETENTION_DAYS"):
+    for name in ("TRANSECT_DATABASE_URL", "TRANSECT_RESULTS_RETENTION_DAYS", "TRANSECT_LOG_LEVEL",
+                 "TRANSECT_LOG_FORMAT", "TRANSECT_LOG_FILE", "TRANSECT_LOG_RESULTS"):
         monkeypatch.delenv(name, raising=False)
     get_settings.cache_clear()
     yield
@@ -29,18 +30,55 @@ def test_database_url_from_env_file(tmp_path):
     (tmp_path / ".env").write_text(f"TRANSECT_DATABASE_URL={URL}\nPOSTGRES_PASSWORD=hunter2\n")
     assert get_settings().database_url.get_secret_value() == URL  # other variables in .env are ignored
 
-def test_results_are_not_saved_by_default(monkeypatch):
+def test_defaults(monkeypatch):
     monkeypatch.setenv("TRANSECT_DATABASE_URL", URL)
     settings = get_settings()
-    assert settings.save_results is False
     assert settings.results_retention_days == 30
+    assert (settings.log_level, settings.log_format, settings.log_file, settings.log_results) == (
+        "info", "json", None, False)
 
-def test_results_settings_from_environment(monkeypatch):
+def test_settings_from_environment(monkeypatch):
     monkeypatch.setenv("TRANSECT_DATABASE_URL", URL)
-    monkeypatch.setenv("TRANSECT_SAVE_RESULTS", "true")
     monkeypatch.setenv("TRANSECT_RESULTS_RETENTION_DAYS", "7")
-    assert get_settings().save_results is True
-    assert get_settings().results_retention_days == 7
+    monkeypatch.setenv("TRANSECT_LOG_LEVEL", "WARNING")  # any case
+    monkeypatch.setenv("TRANSECT_LOG_FORMAT", "Text")
+    monkeypatch.setenv("TRANSECT_LOG_FILE", "/var/log/transect.log")
+    monkeypatch.setenv("TRANSECT_LOG_RESULTS", "true")
+    settings = get_settings()
+    assert settings.results_retention_days == 7
+    assert (settings.log_level, settings.log_format, settings.log_file, settings.log_results) == (
+        "warning", "text", "/var/log/transect.log", True)
+
+def test_logging_settings_from_env_file(tmp_path):
+    (tmp_path / ".env").write_text(f"TRANSECT_DATABASE_URL={URL}\nTRANSECT_LOG_RESULTS=1\nTRANSECT_LOG_FORMAT=text\n")
+    assert (get_settings().log_results, get_settings().log_format) == (True, "text")
+
+@pytest.mark.parametrize("value", ["false", "0", "no", "off"])
+def test_log_results_false_values(monkeypatch, value):
+    monkeypatch.setenv("TRANSECT_DATABASE_URL", URL)
+    monkeypatch.setenv("TRANSECT_LOG_RESULTS", value)
+    assert get_settings().log_results is False
+
+def test_empty_variable_counts_as_unset(monkeypatch):
+    monkeypatch.setenv("TRANSECT_DATABASE_URL", URL)
+    monkeypatch.setenv("TRANSECT_LOG_FILE", "")
+    assert get_settings().log_file is None
+
+@pytest.mark.parametrize("name, value", [
+    ("TRANSECT_LOG_LEVEL", "verbose"),
+    ("TRANSECT_LOG_FORMAT", "jsno"),
+    ("TRANSECT_LOG_RESULTS", "maybe"),
+])
+def test_invalid_logging_settings_name_the_variable(monkeypatch, name, value):
+    monkeypatch.setenv("TRANSECT_DATABASE_URL", URL)
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ConfigError, match=f"^fix {name} \\("):
+        get_settings()
+
+def test_missing_and_invalid_settings_are_reported_together(monkeypatch):
+    monkeypatch.setenv("TRANSECT_LOG_FORMAT", "xml")
+    with pytest.raises(ConfigError, match="^set TRANSECT_DATABASE_URL; fix TRANSECT_LOG_FORMAT"):
+        get_settings()
 
 def test_retention_must_be_positive(monkeypatch):
     monkeypatch.setenv("TRANSECT_DATABASE_URL", URL)

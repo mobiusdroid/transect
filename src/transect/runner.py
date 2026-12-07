@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 from pydantic import BaseModel, JsonValue, ValidationError
 
+from transect.checks import REGISTRY
 from transect.checks.base import Check, CheckResult
 
 CHECK_TIMEOUT = 15
@@ -19,7 +20,7 @@ class InvalidResult(ValueError):
 
 
 class CheckRun(BaseModel):
-    """One execution of one check on one host: what the API returns and what the daemon saves."""
+    """One execution of one check on one host: what the API returns, logs and saves."""
     host_id: int
     host: str
     check_name: str
@@ -81,3 +82,11 @@ async def run_check(host_id: int, host: str, cls: type[Check], config: dict) -> 
     duration_ms = (time.perf_counter() - started) * 1000
     return CheckRun(host_id=host_id, host=host, check_name=cls.name, started_at=started_at,
                     duration_ms=duration_ms, results=result.results, error=result.error)
+
+async def run_configured_check(host_id: int, host: str, check_name: str, config: dict) -> CheckRun:
+    """Run a check configured on a host. Never raises: a check whose module was removed is returned as an error."""
+    cls = REGISTRY.get(check_name)
+    if cls is None:
+        return CheckRun(host_id=host_id, host=host, check_name=check_name, started_at=datetime.now(UTC),
+                        duration_ms=0, error="no module in transect.checks provides this check")
+    return await run_check(host_id, host, cls, config)

@@ -55,7 +55,7 @@ A check subclasses `Check` and defines:
 
 `host` is a DNS name or IP address. Anything protocol-specific, such as a scheme, port, or path, belongs in `Config`. A check times out after 15 seconds.
 
-Restart the API and daemon after adding a module. Until then, the API returns `{"detail":"Unknown check: checkname"}`.
+Restart the API after adding a module. Until then, the API returns `{"detail":"Unknown check: checkname"}`.
 
 Add unit tests to `tests/` for each new module. If you remove an included module, remove its tests too.
 

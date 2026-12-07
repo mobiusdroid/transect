@@ -1,7 +1,7 @@
 [project]
 name = "transect"
 version = "0.1.0.dev0"
-description = "Transect is a REST API-driven host monitoring framework. You add hosts and assign checks to them through the API, and a daemon runs those checks on a schedule. Check modules are pluggable and return JSON results."
+description = "Transect is a REST API-driven host monitoring framework. You add hosts, assign checks to them, run the checks and read their saved results, all through the API. Check modules are pluggable and return JSON results."
 readme = "README.md"
 authors = [
     { name = "mobiusdroid", email = "mobiusdroid@earth" }

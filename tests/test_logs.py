@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 from transect.logs import (
+    RESULTS_LOGGER,
     JsonFormatter,
     RedactingFormatter,
     TextFormatter,
@@ -14,7 +15,7 @@ from transect.logs import (
 
 
 def record(msg="check finished", fields=None):
-    r = logging.LogRecord("transect.daemon", logging.INFO, __file__, 1, msg, None, None)
+    r = logging.LogRecord("transect.api", logging.INFO, __file__, 1, msg, None, None)
     if fields is not None:
         r.fields = fields
     return r
@@ -24,7 +25,7 @@ def test_json_formatter_writes_one_parseable_line_with_fields():
     assert "\n" not in line
     entry = json.loads(line)
     assert entry["level"] == "info"
-    assert entry["logger"] == "transect.daemon"
+    assert entry["logger"] == "transect.api"
     assert entry["msg"] == "check finished"
     assert entry["ts"].endswith("+00:00")  # UTC, so Loki can use it as the entry's timestamp
     assert entry["host_id"] == 1
@@ -55,12 +56,12 @@ def test_stderr_logs_are_json_by_default():
 import logging
 from transect.logs import setup_logging
 setup_logging()
-logging.getLogger("transect.daemon").info("check finished", extra={"fields": {"host_id": 1}})
+logging.getLogger("transect.api").info("check finished", extra={"fields": {"host_id": 1}})
 logging.getLogger("somelib").warning("careful")
 """
     stderr = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True).stderr
     entries = [json.loads(line) for line in stderr.splitlines()]
-    assert {(e["logger"], e["msg"]) for e in entries} == {("transect.daemon", "check finished"), ("somelib", "careful")}
+    assert {(e["logger"], e["msg"]) for e in entries} == {("transect.api", "check finished"), ("somelib", "careful")}
 
 def log_in_subprocess(tmp_path, **setup_kwargs) -> tuple[list[dict], list[dict]]:
     """Call setup_logging(**setup_kwargs), log one result and one ordinary record, and return the
@@ -73,38 +74,53 @@ import logging
 from transect.logs import RESULTS_LOGGER, setup_logging
 setup_logging(**{setup_kwargs!r})
 logging.getLogger(RESULTS_LOGGER).info("check finished", extra={{"fields": {{"host_id": 1}}}})
-logging.getLogger("transect.daemon").info("daemon started")
+logging.getLogger("transect.api").info("api started")
 """
     stderr = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True).stderr
     in_file = path.read_text().splitlines() if path.exists() else []
     return [json.loads(line)["msg"] for line in stderr.splitlines()], [json.loads(line)["msg"] for line in in_file]
 
-def test_results_are_not_printed_by_default(tmp_path):
-    assert log_in_subprocess(tmp_path) == (["daemon started"], [])
+def test_results_are_off_by_default(tmp_path):
+    assert log_in_subprocess(tmp_path) == (["api started"], [])
+    assert log_in_subprocess(tmp_path, file=True) == ([], ["api started"])
 
-def test_console_results_prints_results_to_stderr(tmp_path):
-    assert log_in_subprocess(tmp_path, console_results=True) == (["check finished", "daemon started"], [])
+def test_results_go_to_stderr_with_the_other_logs(tmp_path):
+    assert log_in_subprocess(tmp_path, results=True) == (["check finished", "api started"], [])
 
-def test_log_file_gets_results_without_printing_them(tmp_path):
-    assert log_in_subprocess(tmp_path, file=True) == ([], ["check finished", "daemon started"])
+def test_results_go_to_the_log_file_with_the_other_logs(tmp_path):
+    assert log_in_subprocess(tmp_path, file=True, results=True) == ([], ["check finished", "api started"])
 
-def test_console_results_with_log_file_prints_only_results(tmp_path):
-    assert log_in_subprocess(tmp_path, file=True, console_results=True) == (
-        ["check finished"], ["check finished", "daemon started"])
+def test_results_are_logged_whatever_the_level(tmp_path):
+    assert log_in_subprocess(tmp_path, level="warning", results=True) == (["check finished"], [])
 
-def test_uvicorn_log_config_uses_json_by_default(monkeypatch):
-    monkeypatch.delenv("TRANSECT_LOG_FORMAT", raising=False)
+def test_results_are_json_when_other_logs_are_text(tmp_path):
+    path = tmp_path / "transect.log"
+    script = f"""
+import logging
+from transect.logs import RESULTS_LOGGER, setup_logging
+setup_logging(file={str(path)!r}, fmt="text", results=True)
+logging.getLogger(RESULTS_LOGGER).info("check finished", extra={{"fields": {{"host_id": 1, "results": {{"a": 1}}}}}})
+logging.getLogger("transect.api").info("api started", extra={{"fields": {{"port": 8000}}}})
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)
+    result, other = path.read_text().splitlines()
+    assert json.loads(result) | {"ts": None} == {"ts": None, "level": "info", "logger": RESULTS_LOGGER,
+                                                 "msg": "check finished", "host_id": 1, "results": {"a": 1}}
+    assert other.endswith("  INFO     api started  port=8000")
+
+def test_results_logger_name_is_stable():
+    assert RESULTS_LOGGER == "transect.check_results"  # documented; Loki queries filter on it
+
+def test_uvicorn_log_config_uses_json_by_default():
     config = uvicorn_log_config()
     assert all(f["inner"] == {"()": "transect.logs.JsonFormatter"} for f in config["formatters"].values())
 
-def test_uvicorn_log_config_keeps_uvicorn_formatters_for_text(monkeypatch):
-    monkeypatch.setenv("TRANSECT_LOG_FORMAT", "text")
-    assert all(f["inner"]["()"].startswith("uvicorn.") for f in uvicorn_log_config()["formatters"].values())
+def test_uvicorn_log_config_keeps_uvicorn_formatters_for_text():
+    assert all(f["inner"]["()"].startswith("uvicorn.") for f in uvicorn_log_config("text")["formatters"].values())
 
-def test_uvicorn_log_config_redacts_every_formatter(monkeypatch):
+def test_uvicorn_log_config_redacts_every_formatter():
     for fmt in ("json", "text"):
-        monkeypatch.setenv("TRANSECT_LOG_FORMAT", fmt)
-        assert all(f["()"] == "transect.logs.redacting_formatter" for f in uvicorn_log_config()["formatters"].values())
+        assert all(f["()"] == "transect.logs.redacting_formatter" for f in uvicorn_log_config(fmt)["formatters"].values())
 
 def test_redact_masks_the_secret_but_keeps_the_key_id():
     assert redact("GET /api/hosts?key=tsk_12_aB3-x_Y9 HTTP/1.1") == "GET /api/hosts?key=tsk_12_[REDACTED] HTTP/1.1"
