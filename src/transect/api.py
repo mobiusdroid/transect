@@ -5,6 +5,7 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated
+from urllib.parse import urlencode
 
 from fastapi import (
     APIRouter,
@@ -248,13 +249,14 @@ RUN_RESPONSES = {503: {"description": "The checks ran, but their results couldn'
 Save = Annotated[bool, Query(
     description="Save the results to the database, so the results endpoints return them. "
                 "Off by default; results are returned either way, and logged if TRANSECT_LOG_RESULTS is on.",
+    examples=[True],  # the docs' second curl command, for schedulers recording history
 )]
 
 @api.post("/hosts/{host_id}/run", response_model=list[CheckRun], responses=RUN_RESPONSES)
 async def run_host_checks(host_id: int, save: Save = False, db: Session = Depends(get_db)):
-    """Run every check on a host once, right now, at the same time. With save=true, the results are saved.
+    """Run every check on a host once, right now, at the same time. Results are returned, and saved only with save=true.
 
-    Failed checks still return 200, with 'error' set, and are saved too. Checks whose module was removed are included as errors. With save=true, returns 503 if the results couldn't be saved.
+    Failed checks still return 200, with 'error' set; with save=true they're saved like any other result. Checks whose module was removed are included as errors. With save=true, returns 503 if the results couldn't be saved; without it, the database isn't written to.
     """
     host = get_active_host(db, host_id)
     checks = db.query(HostCheck).filter(
@@ -264,9 +266,9 @@ async def run_host_checks(host_id: int, save: Save = False, db: Session = Depend
 
 @api.post("/hosts/{host_id}/checks/{check_name}/run", response_model=CheckRun, responses=RUN_RESPONSES)
 async def run_host_check(host_id: int, check_name: str, save: Save = False, db: Session = Depends(get_db)):
-    """Run one of a host's checks once, right now. With save=true, the result is saved.
+    """Run one of a host's checks once, right now. The result is returned, and saved only with save=true.
 
-    A failed check still returns 200, with 'error' set, and is saved too, as is a check whose module was removed. With save=true, returns 503 if the result couldn't be saved.
+    A failed check, or one whose module was removed, still returns 200, with 'error' set; with save=true it's saved like any other result. With save=true, returns 503 if the result couldn't be saved; without it, the database isn't written to.
     """
     host = get_active_host(db, host_id)
     check = get_active_check(db, host_id, check_name)
@@ -313,19 +315,35 @@ app.include_router(api)
 
 def curl_command(method: str, url: str, body: dict | None = None, auth: bool = False) -> str:
     """Return the curl command for one request, sending $TRANSECT_API_KEY if 'auth'."""
-    command = f"curl -X {method.upper()} {url}"
+    command = f'curl -X {method.upper()} "{url}"' if "?" in url else f"curl -X {method.upper()} {url}"  # & is special
     if auth:
         command += ' -H "Authorization: Bearer $TRANSECT_API_KEY"'
     if body is not None:
         command += f""" -H "Content-Type: application/json" -d '{json.dumps(body)}'"""
     return command
 
+def example_query(operation: dict) -> str:
+    """Return a query string setting every query parameter that has an example, e.g. 'save=true'; '' if none do."""
+    values = {}
+    for param in operation.get("parameters", []):
+        examples = param["schema"].get("examples")
+        if param["in"] == "query" and examples:
+            value = examples[0]
+            values[param["name"]] = json.dumps(value) if isinstance(value, bool) else value  # true, not True
+    return urlencode(values)
+
 def curl_commands(method: str, url: str, operation: dict, models: dict) -> list[str]:
-    """Return example curl commands for an endpoint: one per named body example, otherwise just one."""
+    """Return example curl commands for an endpoint: one per named body example, otherwise just one.
+
+    An endpoint without a body whose query parameters have examples gets a second command that sets them.
+    """
     auth = "security" in operation  # FastAPI lists the bearer scheme on routes that require a key
     content = operation.get("requestBody", {}).get("content", {}).get("application/json")
     if content is None:
-        return [curl_command(method, url, auth=auth)]
+        commands = [curl_command(method, url, auth=auth)]
+        if query := example_query(operation):
+            commands.append(curl_command(method, f"{url}?{query}", auth=auth))
+        return commands
     if "examples" in content:  # named after the check they configure, see check_examples
         return [curl_command(method, url.replace("{check_name}", name), example["value"], auth)
                 for name, example in content["examples"].items()]

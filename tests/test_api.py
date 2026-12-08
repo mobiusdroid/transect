@@ -442,6 +442,18 @@ def test_docs_show_a_curl_command_for_every_endpoint(client):
         for method, operation in operations.items():
             assert f"curl -X {method.upper()} http://127.0.0.1:8000" in operation["description"], path
 
+@pytest.mark.parametrize("path", ["/api/hosts/{host_id}/run", "/api/hosts/{host_id}/checks/{check_name}/run"])
+def test_docs_show_how_to_run_with_and_without_saving(client, path):
+    operation = client.get("/openapi.json").json()["paths"][path]["post"]
+    assert f"curl -X POST http://127.0.0.1:8000{path} -H" in operation["description"]
+    assert f'curl -X POST "http://127.0.0.1:8000{path}?save=true" -H' in operation["description"]
+    [save] = [p for p in operation["parameters"] if p["name"] == "save"]
+    assert (save["in"], save["required"], save["schema"]["default"]) == ("query", False, False)
+
+def test_docs_show_a_time_range_for_results(client):
+    operation = client.get("/openapi.json").json()["paths"]["/api/hosts/{host_id}/results"]["get"]
+    assert '/api/hosts/{host_id}/results?start_at=2026-11-10&end_at=2026-11-11"' in operation["description"]
+
 def test_docs_show_the_example_body_for_creating_a_host(client):
     operation = client.get("/openapi.json").json()["paths"]["/api/hosts"]["post"]
     assert """-d '{"host": "example.com"}'""" in operation["description"]
