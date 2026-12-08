@@ -211,7 +211,7 @@ def test_run_host_checks(client, db, host_id, monkeypatch):
             HostCheck(host_id=host_id, check_name="removed_check", config={}),
         ])
         session.commit()
-    r = client.post(f"/api/hosts/{host_id}/run")
+    r = client.post(f"/api/hosts/{host_id}/run?save=true")
     assert r.status_code == 200
     runs = {run["check_name"]: run for run in r.json()}
     assert set(runs) == {_EchoCheck.name, _FailingCheck.name, "removed_check"}
@@ -220,12 +220,12 @@ def test_run_host_checks(client, db, host_id, monkeypatch):
     assert runs[_FailingCheck.name]["error"]
     assert runs["removed_check"]["error"]
     assert all(run["host_id"] == host_id and run["host"] == "example.com" for run in runs.values())
-    # every run is saved, failures included, and reads back as it was returned
+    # with save=true every run is saved, failures included, and reads back as it was returned
     assert sorted(client.get(f"/api/hosts/{host_id}/results").json(), key=lambda run: run["check_name"]) == [
         runs[name] for name in sorted(runs)]
 
 def test_run_host_checks_with_no_checks(client, db, host_id):
-    assert client.post(f"/api/hosts/{host_id}/run").json() == []
+    assert client.post(f"/api/hosts/{host_id}/run?save=true").json() == []
     assert saved_count(db) == 0
 
 def test_run_missing_or_deleted_host(client, host_id):
@@ -251,7 +251,7 @@ def echo_host(client, db, host_id, monkeypatch):
     return host_id
 
 def test_run_one_check(client, echo_host):
-    r = client.post(f"/api/hosts/{echo_host}/checks/{_EchoCheck.name}/run")
+    r = client.post(f"/api/hosts/{echo_host}/checks/{_EchoCheck.name}/run?save=true")
     assert r.status_code == 200
     run = r.json()
     assert (run["host_id"], run["host"], run["check_name"]) == (echo_host, "example.com", _EchoCheck.name)
@@ -259,7 +259,7 @@ def test_run_one_check(client, echo_host):
     assert client.get(f"/api/hosts/{echo_host}/results").json() == [run]  # only this check ran
 
 def test_run_one_failing_check_is_saved(client, echo_host):
-    run = client.post(f"/api/hosts/{echo_host}/checks/{_FailingCheck.name}/run").json()
+    run = client.post(f"/api/hosts/{echo_host}/checks/{_FailingCheck.name}/run?save=true").json()
     assert run["error"] == "ConnectionError: refused"
     assert client.get(f"/api/hosts/{echo_host}/checks/{_FailingCheck.name}/results").json() == [run]
 
@@ -267,7 +267,7 @@ def test_run_one_check_whose_module_was_removed(client, db, host_id):
     with db() as session:
         session.add(HostCheck(host_id=host_id, check_name="removed_check", config={}))
         session.commit()
-    r = client.post(f"/api/hosts/{host_id}/checks/removed_check/run")
+    r = client.post(f"/api/hosts/{host_id}/checks/removed_check/run?save=true")
     assert r.status_code == 200
     assert r.json()["error"] == "no module in transect.checks provides this check"
     assert saved_count(db) == 1
@@ -291,11 +291,29 @@ def unreachable_database(db, runs):
 @pytest.mark.parametrize("path", ["/run", f"/checks/{_EchoCheck.name}/run"])
 def test_failed_save_is_a_503(client, db, echo_host, monkeypatch, caplog, path):
     monkeypatch.setattr("transect.api.save_runs", unreachable_database)
-    r = client.post(f"/api/hosts/{echo_host}{path}")
+    r = client.post(f"/api/hosts/{echo_host}{path}?save=true")
     assert r.status_code == 503
     assert r.json() == {"detail": "Checks ran, but their results couldn't be saved"}
     failure = next(rec for rec in caplog.records if rec.getMessage() == "saving results failed")
     assert failure.fields["error"] == "ConnectionRefusedError: server down"
+
+@pytest.mark.parametrize("path", ["/run", f"/checks/{_EchoCheck.name}/run"])
+@pytest.mark.parametrize("query", ["", "?save=false", "?save=0"])
+def test_results_are_not_saved_unless_asked(client, db, echo_host, path, query):
+    r = client.post(f"/api/hosts/{echo_host}{path}{query}")
+    assert r.status_code == 200
+    assert r.json()  # returned, though not saved
+    assert saved_count(db) == 0
+
+@pytest.mark.parametrize("path", ["/run", f"/checks/{_EchoCheck.name}/run"])
+def test_unreachable_database_does_not_matter_without_save(client, echo_host, monkeypatch, path):
+    monkeypatch.setattr("transect.api.save_runs", unreachable_database)
+    assert client.post(f"/api/hosts/{echo_host}{path}").status_code == 200
+
+def test_save_rejects_values_that_are_not_booleans(client, echo_host):
+    r = client.post(f"/api/hosts/{echo_host}/run?save=maybe")
+    assert r.status_code == 422
+    assert r.json()["detail"][0]["loc"] == ["query", "save"]
 
 def result_records(caplog):
     return [rec for rec in caplog.records if rec.name == RESULTS_LOGGER]
@@ -306,6 +324,7 @@ def test_results_are_not_logged_by_default(client, echo_host, caplog):
     assert result_records(caplog) == []
 
 def test_results_are_logged_when_on(client, echo_host, caplog):
+    # logging doesn't depend on saving: these runs aren't saved (no save=true) but are still logged
     caplog.set_level(logging.INFO, logger=RESULTS_LOGGER)
     runs = client.post(f"/api/hosts/{echo_host}/run").json()
     records = result_records(caplog)
@@ -315,7 +334,7 @@ def test_results_are_logged_when_on(client, echo_host, caplog):
 def test_results_are_logged_even_when_saving_fails(client, echo_host, monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger=RESULTS_LOGGER)
     monkeypatch.setattr("transect.api.save_runs", unreachable_database)
-    assert client.post(f"/api/hosts/{echo_host}/checks/{_EchoCheck.name}/run").status_code == 503
+    assert client.post(f"/api/hosts/{echo_host}/checks/{_EchoCheck.name}/run?save=true").status_code == 503
     assert [rec.fields["check_name"] for rec in result_records(caplog)] == [_EchoCheck.name]
 
 T0 = datetime(2026, 11, 10, 4, 0, tzinfo=UTC)
