@@ -64,7 +64,7 @@ uv run transect api                 # http://127.0.0.1:8000
 uv run transect api --log-results   # also log every check run, see Logging
 ```
 
-Checks run only when the API is asked to run them, so to monitor on a schedule, call the [run endpoints](#running-checks) from cron, a systemd timer, CI or any other scheduler.
+Checks run only when the API is asked to run them, so to monitor on a schedule, call the [run endpoints](#running-checks) with `?save=true` from cron, a systemd timer, CI or any other scheduler.
 
 List discovered check modules:
 
@@ -104,15 +104,21 @@ curl -X POST -H "Authorization: Bearer $TRANSECT_API_KEY" http://127.0.0.1:8000/
 curl -X POST -H "Authorization: Bearer $TRANSECT_API_KEY" http://127.0.0.1:8000/api/hosts/1/checks/status_code/run
 ```
 
-Each run is returned and saved to the `check_results` table. A check that fails, or whose module was removed, still returns 200 with `error` set, and is saved too. A check that takes more than 15 seconds fails with a timeout, so a request returns within about 15 seconds however many checks the host has.
+Each run is returned, but **not saved unless you add `?save=true`**, so you can try a check without adding to its history. A scheduler that records results should always pass it:
 
-If the results can't be saved, for example because the database is unreachable, the request returns 503 and nothing is saved, so your scheduler can retry. With [result logging](#logging) on, the results are logged before saving, so the log still has them.
+```bash
+curl -X POST -H "Authorization: Bearer $TRANSECT_API_KEY" "http://127.0.0.1:8000/api/hosts/1/run?save=true"
+```
+
+Saved runs go to the `check_results` table, where the [results endpoints](#reading-results) read them. A check that fails, or whose module was removed, still returns 200 with `error` set, and is saved too. A check that takes more than 15 seconds fails with a timeout, so a request returns within about 15 seconds however many checks the host has. With [result logging](#logging) on, every run is logged, whether or not it's saved.
+
+With `save=true`, if the results can't be saved, for example because the database is unreachable, the request returns 503 and nothing is saved, so your scheduler can retry. With [result logging](#logging) on, the results are logged before saving, so the log still has them.
 
 Transect doesn't stop a check from running twice at once, so if your scheduler can start a run before the previous one finishes, both are saved.
 
 ### Reading results
 
-Saved results are available from the API, for all of a host's checks or for one:
+Results saved with `save=true` are available from the API, for all of a host's checks or for one:
 
 ```bash
 curl -H "Authorization: Bearer $TRANSECT_API_KEY" http://127.0.0.1:8000/api/hosts/1/results

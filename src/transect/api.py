@@ -80,8 +80,8 @@ def get_active_check(db: Session, host_id: int, check_name: str) -> HostCheck:
         raise HTTPException(status_code=404, detail="Check not found for this host")
     return db_item
 
-async def run_and_save(db: Session, host: Host, checks: list[HostCheck]) -> list[CheckRun]:
-    """Run checks on a host at once, log each result if TRANSECT_LOG_RESULTS is on, then save them all.
+async def run_checks(db: Session, host: Host, checks: list[HostCheck], save: bool) -> list[CheckRun]:
+    """Run checks on a host at once, log each result if TRANSECT_LOG_RESULTS is on, then save them all if 'save'.
 
     Results are logged before saving, so the log still has them if the save fails. A failed save is a 503.
     """
@@ -96,6 +96,8 @@ async def run_and_save(db: Session, host: Host, checks: list[HostCheck]) -> list
         for run in runs:
             result_log.info("check failed" if run.error else "check finished",
                             extra={"fields": run.model_dump(mode="json")})
+    if not save:
+        return runs
     try:
         save_runs(db, runs)
     except DBAPIError as e:
@@ -211,7 +213,7 @@ def get_host_results(host_id: int, params: Annotated[ResultsQuery, Depends()], d
 
     With no times given, returns the newest results, newest first. With start_at, returns results from that time on, oldest first; with end_at, results before that time, newest first. With both, returns results in that range, oldest first. limit caps the count either way.
 
-    Results are saved by the run endpoints.
+    Results are saved by the run endpoints when called with save=true.
     """
     host = get_active_host(db, host_id)
     return query_results(db, host, params)
@@ -240,29 +242,35 @@ def get_host_check(host_id: int, check_name: str, db: Session = Depends(get_db))
     get_active_host(db, host_id)
     return get_active_check(db, host_id, check_name)
 
-RUN_RESPONSES = {503: {"description": "The checks ran, but their results couldn't be saved"}}
+RUN_RESPONSES = {503: {"description": "The checks ran, but their results couldn't be saved (only with save=true)"}}
+
+# off by default, so trying a check doesn't add to its history; a scheduler recording results passes save=true
+Save = Annotated[bool, Query(
+    description="Save the results to the database, so the results endpoints return them. "
+                "Off by default; results are returned either way, and logged if TRANSECT_LOG_RESULTS is on.",
+)]
 
 @api.post("/hosts/{host_id}/run", response_model=list[CheckRun], responses=RUN_RESPONSES)
-async def run_host_checks(host_id: int, db: Session = Depends(get_db)):
-    """Run every check on a host once, right now, at the same time, and save the results.
+async def run_host_checks(host_id: int, save: Save = False, db: Session = Depends(get_db)):
+    """Run every check on a host once, right now, at the same time. With save=true, the results are saved.
 
-    Failed checks still return 200, with 'error' set, and are saved too. Checks whose module was removed are included as errors. Returns 503 if the results couldn't be saved.
+    Failed checks still return 200, with 'error' set, and are saved too. Checks whose module was removed are included as errors. With save=true, returns 503 if the results couldn't be saved.
     """
     host = get_active_host(db, host_id)
     checks = db.query(HostCheck).filter(
         HostCheck.host_id == host_id, HostCheck.deleted_at.is_(None)
     ).order_by(HostCheck.check_name).all()
-    return await run_and_save(db, host, checks)
+    return await run_checks(db, host, checks, save)
 
 @api.post("/hosts/{host_id}/checks/{check_name}/run", response_model=CheckRun, responses=RUN_RESPONSES)
-async def run_host_check(host_id: int, check_name: str, db: Session = Depends(get_db)):
-    """Run one of a host's checks once, right now, and save the result.
+async def run_host_check(host_id: int, check_name: str, save: Save = False, db: Session = Depends(get_db)):
+    """Run one of a host's checks once, right now. With save=true, the result is saved.
 
-    A failed check still returns 200, with 'error' set, and is saved too, as is a check whose module was removed. Returns 503 if the result couldn't be saved.
+    A failed check still returns 200, with 'error' set, and is saved too, as is a check whose module was removed. With save=true, returns 503 if the result couldn't be saved.
     """
     host = get_active_host(db, host_id)
     check = get_active_check(db, host_id, check_name)
-    [run] = await run_and_save(db, host, [check])
+    [run] = await run_checks(db, host, [check], save)
     return run
 
 @api.put("/hosts/{host_id}/checks/{check_name}", response_model=HostCheckResponse)
