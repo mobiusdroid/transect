@@ -264,6 +264,25 @@ def test_delete_waiting_on_a_put_deletes_the_new_check(client, db, host_id, host
     with db() as session:  # without the lock, the delete wouldn't see the new check and would leave it active
         assert session.get(HostCheck, (host_id, "status_code")).deleted_at is not None
 
+def test_deleting_a_check_waits_for_the_host_lock(client, db, host_id, host_lock, background):
+    host_lock.add(HostCheck(host_id=host_id, check_name="status_code", config={"scheme": "https"}))
+    host_lock.commit()
+    get_active_host(host_lock, host_id, lock=True)  # locked again, as by a PUT or host delete in progress
+    delete = background.submit(client.delete, f"/api/hosts/{host_id}/checks/status_code")
+    assert blocked(delete)
+    host_lock.commit()
+    assert delete.result(timeout=10).status_code == 204
+
+@pytest.mark.parametrize("check_name, body, status_code", [
+    ("nope", HTTPS, 404),
+    ("status_code", {"config": {"scheme": "https", "timeout": "soon"}}, 422),
+], ids=["unknown-check", "invalid-config"])
+def test_invalid_puts_do_not_wait_for_the_host_lock(client, host_id, host_lock, background,
+                                                    check_name, body, status_code):
+    put = background.submit(client.put, f"/api/hosts/{host_id}/checks/{check_name}", json=body)
+    assert not blocked(put)  # rejected before taking the lock
+    assert put.result().status_code == status_code
+
 def test_saving_results_is_not_blocked_by_the_host_lock(db, host_id, host_lock):
     run = CheckRun(host_id=host_id, host="example.com", check_name="status_code",
                    started_at=datetime.now(UTC), duration_ms=1.0)
@@ -605,8 +624,21 @@ def test_every_api_route_requires_a_key(anon_client, method, path):
     assert r.status_code == 401
     assert r.headers["WWW-Authenticate"] == "Bearer"
 
-def test_root_is_public(anon_client):
-    assert anon_client.get("/").status_code == 200
+def test_health_is_public_and_checks_the_database(anon_client):
+    r = anon_client.get("/health")
+    assert r.status_code == 200
+    assert r.json() == {"status": "ok"}
+
+def test_health_is_a_503_when_the_database_is_down(anon_client, caplog):
+    class Unreachable:
+        def execute(self, statement):
+            raise OperationalError("SELECT 1", {}, ConnectionRefusedError("server down"))
+
+    app.dependency_overrides[get_db] = Unreachable  # anon_client clears the overrides afterwards
+    r = anon_client.get("/health")
+    assert r.status_code == 503
+    assert r.json() == {"detail": "Database unavailable"}
+    assert "ConnectionRefusedError: server down" in caplog.records[-1].fields["error"]
 
 def test_valid_key_is_accepted(anon_client, token):
     r = anon_client.get("/api/hosts", headers={"Authorization": f"Bearer {token}"})
@@ -686,7 +718,7 @@ def test_rejection_logs_the_key_id_but_not_the_secret(anon_client, token, caplog
 
 def test_docs_send_the_key_only_where_needed(client):
     paths = client.get("/openapi.json").json()["paths"]
-    assert "Authorization" not in paths["/"]["get"]["description"]
+    assert "Authorization" not in paths["/health"]["get"]["description"]
     for path, operations in paths.items():
         if path.startswith("/api/"):
             for operation in operations.values():
