@@ -7,7 +7,12 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select, text
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import (
+    IntegrityError,
+    InterfaceError,
+    OperationalError,
+    ProgrammingError,
+)
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from transect.api import (
@@ -413,6 +418,8 @@ def unreachable_database(db, runs):
 DATABASE_DOWN = [
     pytest.param(OperationalError("SQL", {}, ConnectionRefusedError("server down")),
                  "ConnectionRefusedError: server down", id="driver-error"),
+    pytest.param(InterfaceError("SQL", {}, ConnectionResetError("connection closed")),
+                 "ConnectionResetError: connection closed", id="connection-lost"),
     # no pooled connection free within the pool timeout; not a DBAPIError
     pytest.param(PoolTimeoutError("QueuePool limit of size 5 overflow 10 reached"),
                  "TimeoutError: QueuePool limit of size 5 overflow 10 reached", id="pool-timeout"),
@@ -656,17 +663,35 @@ def test_health_is_public_and_checks_the_database(anon_client):
     assert r.status_code == 200
     assert r.json() == {"status": "ok"}
 
-@pytest.mark.parametrize("error, logged", DATABASE_DOWN)
-def test_health_is_a_503_when_the_database_is_down(anon_client, caplog, error, logged):
-    class Unavailable:
-        def execute(self, statement):
-            raise error
+def failing_session(error):
+    """A get_db override whose session raises 'error' on any use. anon_client clears the overrides afterwards."""
+    class FailingSession:
+        def __getattr__(self, name):
+            def fail(*args, **kwargs):
+                raise error
+            return fail
+    return FailingSession
 
-    app.dependency_overrides[get_db] = Unavailable  # anon_client clears the overrides afterwards
-    r = anon_client.get("/health")
+@pytest.mark.parametrize("path", ["/health", "/api/hosts"])  # public, and behind the API key check
+@pytest.mark.parametrize("error, logged", DATABASE_DOWN)
+def test_unreachable_database_is_a_503(anon_client, token, caplog, path, error, logged):
+    app.dependency_overrides[get_db] = failing_session(error)
+    r = anon_client.get(path, headers={"Authorization": f"Bearer {token}"})
     assert r.status_code == 503
     assert r.json() == {"detail": "Database unavailable"}
-    assert caplog.records[-1].fields["error"] == logged
+    failure = next(rec for rec in caplog.records if rec.getMessage() == "database unavailable")
+    assert failure.fields == {"method": "GET", "path": path, "error": logged}
+
+def test_other_database_errors_are_not_reported_as_unavailable(anon_client):
+    error = ProgrammingError("SELECT", {}, Exception('relation "hosts" does not exist'))  # e.g. not migrated
+    app.dependency_overrides[get_db] = failing_session(error)
+    with pytest.raises(ProgrammingError):  # a bug, so a 500; TestClient raises it instead
+        anon_client.get("/health")
+
+def test_docs_list_the_503_on_every_route(client):
+    for path, operations in client.get("/openapi.json").json()["paths"].items():
+        for method, operation in operations.items():
+            assert "503" in operation["responses"], f"{method.upper()} {path}"
 
 def test_valid_key_is_accepted(anon_client, token):
     r = anon_client.get("/api/hosts", headers={"Authorization": f"Bearer {token}"})

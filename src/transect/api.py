@@ -13,13 +13,15 @@ from fastapi import (
     FastAPI,
     HTTPException,
     Query,
+    Request,
     Response,
 )
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import AfterValidator, ValidationError
 from sqlalchemy import func, select, update
-from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
@@ -62,18 +64,34 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
+# the database can't be reached: the server is down or refusing connections (OperationalError), the
+# connection broke (InterfaceError), or no pooled connection came free within the pool timeout
+# (SQLAlchemy's own TimeoutError). Other database errors, such as a constraint or a missing table, are
+# bugs, and stay 500s.
+DATABASE_UNAVAILABLE = (OperationalError, InterfaceError, PoolTimeoutError)
+
+DATABASE_UNAVAILABLE_RESPONSES = {503: {"description": "The database can't be reached"}}
+
+async def database_unavailable(request: Request, exc: Exception) -> JSONResponse:
+    """Answer any request that couldn't reach the database with a 503, so clients know to retry.
+
+    Covers every route and dependency, including the API key check, which is the first to use the database.
+    """
+    log.error("database unavailable", extra={"fields": {
+        "method": request.method, "path": request.url.path, "error": describe(exc)}})
+    return JSONResponse(status_code=503, content={"detail": "Database unavailable"})
+
+for exc_class in DATABASE_UNAVAILABLE:
+    app.add_exception_handler(exc_class, database_unavailable)
+
 # every /api route needs an API key; routes outside it (just /health for now) are public
-api = APIRouter(prefix="/api", dependencies=[Depends(require_api_key)])
+api = APIRouter(prefix="/api", dependencies=[Depends(require_api_key)], responses=DATABASE_UNAVAILABLE_RESPONSES)
 
 
 # --- Shared parameters and constants ---
 
 # the request's database session; FastAPI gives every parameter of a request the same one
 DB = Annotated[Session, Depends(get_db)]
-
-# the database can't be reached: a driver error, or no pooled connection free within the pool timeout
-# (SQLAlchemy's own TimeoutError, which isn't a DBAPIError)
-DATABASE_UNAVAILABLE = (DBAPIError, PoolTimeoutError)
 
 # off by default, so trying a check doesn't add to its history; a scheduler recording results passes save=true
 Save = Annotated[bool, Query(
@@ -237,14 +255,10 @@ def query_results(db: Session, host: Host, params: ResultsQuery, check_name: str
 
 # --- Routes: health (public) ---
 
-@app.get("/health", responses={503: {"description": "The database can't be reached"}})
+@app.get("/health", responses=DATABASE_UNAVAILABLE_RESPONSES)
 def health(db: DB):
     """Report whether the API is up and can reach its database. Public, for load balancers and container health checks."""
-    try:
-        db.execute(select(1))
-    except DATABASE_UNAVAILABLE as e:
-        log.warning("health check failed", extra={"fields": {"error": describe(e)}})
-        raise HTTPException(status_code=503, detail="Database unavailable") from None
+    db.execute(select(1))  # if the database can't be reached, database_unavailable makes this a 503
     return {"status": "ok"}
 
 
