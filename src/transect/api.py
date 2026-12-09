@@ -62,11 +62,18 @@ app = FastAPI(lifespan=lifespan)
 # every /api route needs an API key; routes outside it (just / for now) are public
 api = APIRouter(prefix="/api", dependencies=[Depends(require_api_key)])
 
+def first_example(schema: dict) -> dict:
+    """Return a JSON schema's first example, or {} if it has none (missing or an empty list)."""
+    return (schema.get("examples") or [{}])[0]
+
 def check_examples() -> dict:
-    """Build one request body example per installed check for the API docs, from each Config's schema."""
+    """Build one request body example per installed check for the API docs, from each Config's schema.
+
+    A Config with no examples, or an empty list, gets an empty config rather than stopping the app loading.
+    """
     return {
         name: {"summary": name, "value": {
-            "config": cls.Config.model_json_schema().get("examples", [{}])[0],
+            "config": first_example(cls.Config.model_json_schema()),
         }}
         for name, cls in sorted(REGISTRY.items())
     }
@@ -215,8 +222,9 @@ def get_checks():
 
 @api.get("/hosts", response_model=list[HostResponse])
 def get_hosts(db: Session = Depends(get_db)):
-    """List all active (not deleted) hosts."""
-    return db.query(Host).filter(Host.deleted_at.is_(None)).all()
+    """List all active (not deleted) hosts, by ID."""
+    # without an ORDER BY, Postgres returns rows in whatever order it finds them, which changes as rows are updated
+    return db.scalars(select(Host).where(Host.deleted_at.is_(None)).order_by(Host.id)).all()
 
 @api.post("/hosts", response_model=HostResponse, status_code=status.HTTP_201_CREATED)
 def create_host(host: HostCreate, db: Session = Depends(get_db)):
@@ -364,7 +372,7 @@ def curl_commands(method: str, url: str, operation: dict, models: dict) -> list[
         return [curl_command(method, url.replace("{check_name}", name), example["value"], auth)
                 for name, example in content["examples"].items()]
     model = models.get(content["schema"].get("$ref", "").rsplit("/", 1)[-1], {})
-    return [curl_command(method, url, model.get("examples", [{}])[0], auth)]
+    return [curl_command(method, url, first_example(model), auth)]
 
 def add_curl_examples(app: FastAPI, base_url: str = "http://127.0.0.1:8000") -> None:
     """Append example curl commands to every endpoint's description in the API docs."""

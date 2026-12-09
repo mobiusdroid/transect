@@ -5,11 +5,19 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 
-from transect.api import app, delete_host, get_active_host, get_db, load_checks
+from transect.api import (
+    app,
+    check_examples,
+    curl_commands,
+    delete_host,
+    get_active_host,
+    get_db,
+    load_checks,
+)
 from transect.auth import create_api_key, record_use
 from transect.checks import REGISTRY
 from transect.checks.base import Check, CheckResult
@@ -88,6 +96,13 @@ def test_database_rejects_duplicate_active_hosts(db):
         session.add(Host(host="a.example"))
         with pytest.raises(IntegrityError):
             session.commit()
+
+def test_hosts_are_listed_by_id(client, db):
+    ids = [client.post("/api/hosts", json={"host": host}).json()["id"] for host in ("a.example", "b.example")]
+    with db() as session:  # Postgres writes an updated row at the end of the table, so unordered it comes last
+        session.get(Host, ids[0]).host = "c.example"
+        session.commit()
+    assert [host["id"] for host in client.get("/api/hosts").json()] == ids
 
 def test_list_available_checks(client):
     checks = {c["name"]: c for c in client.get("/api/checks").json()}
@@ -530,6 +545,31 @@ def test_check_has_a_valid_example(cls):
     examples = cls.Config.model_json_schema().get("examples")
     assert examples, f"{cls.__name__}.Config needs json_schema_extra={{'examples': [...]}}"
     cls.Config.model_validate(examples[0], extra="forbid")
+
+class _NoExamples(BaseModel):
+    pass
+
+class _EmptyExamples(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"examples": []})
+
+@pytest.mark.parametrize("config", [_NoExamples, _EmptyExamples])
+def test_check_without_an_example_gets_an_empty_one_in_the_docs(monkeypatch, config):
+    class _NoExampleCheck(Check):  # the test above fails for it, but it mustn't stop the app loading
+        name = "api_no_example_check"
+        Config = config
+
+        async def run(self, host, config):
+            return CheckResult()
+
+    monkeypatch.setitem(REGISTRY, _NoExampleCheck.name, _NoExampleCheck)
+    assert check_examples()[_NoExampleCheck.name]["value"] == {"config": {}}
+
+@pytest.mark.parametrize("schema", [{}, {"examples": []}])
+def test_curl_command_for_a_model_without_an_example_sends_an_empty_body(schema):
+    operation = {"requestBody": {"content": {"application/json": {
+        "schema": {"$ref": "#/components/schemas/Body"}}}}}
+    assert curl_commands("post", "http://x/api/things", operation, {"Body": schema}) == [
+        """curl -X POST http://x/api/things -H "Content-Type: application/json" -d '{}'"""]
 
 def test_docs_show_a_curl_command_for_every_endpoint(client):
     for path, operations in client.get("/openapi.json").json()["paths"].items():
