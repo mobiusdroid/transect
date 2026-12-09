@@ -155,12 +155,12 @@ def get_active_host(db: Session, host_id: int, lock: bool = False) -> Host:
         raise HTTPException(status_code=404, detail="Host not found")
     return host
 
-def active_host_id(db: Session, name: str) -> int | None:
+def find_active_host_id(db: Session, name: str) -> int | None:
     """Return the ID of the active host with this name, or None if there isn't one."""
     return db.scalar(select(Host.id).where(Host.host == name, Host.deleted_at.is_(None)))
 
-def host_exists(host_id: int | None) -> HTTPException:
-    """The 409 for a host name that's taken, naming the host that has it.
+def host_conflict(host_id: int | None) -> HTTPException:
+    """Return the 409 for a host name that's taken, naming the host that has it.
 
     The ID is None only if that host was deleted between the conflict and looking it up.
     """
@@ -286,16 +286,16 @@ def get_hosts(db: DB):
 @api.post("/hosts", response_model=HostResponse, status_code=201)
 def create_host(body: HostCreate, db: DB):
     """Create a new host (a DNS name or IP address). URLs and host:port are rejected with 422."""
-    existing_id = active_host_id(db, body.host)
+    existing_id = find_active_host_id(db, body.host)
     if existing_id is not None:
-        raise host_exists(existing_id)
+        raise host_conflict(existing_id)
     host = Host(host=body.host)
     db.add(host)
     try:
         db.commit()
     except IntegrityError:  # another request added the same host after the check above
         db.rollback()
-        raise host_exists(active_host_id(db, body.host)) from None
+        raise host_conflict(find_active_host_id(db, body.host)) from None
     db.refresh(host)
     return host
 

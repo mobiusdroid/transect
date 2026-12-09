@@ -16,9 +16,9 @@ from sqlalchemy.exc import (
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from transect.api import (
-    active_host_id,
     app,
     delete_host,
+    find_active_host_id,
     get_active_host,
     get_db,
     load_checks,
@@ -100,9 +100,9 @@ def test_duplicate_added_at_the_same_time_names_the_existing_host(client, host_i
 
     def missed_the_first_time(db, name):  # as if the other request hadn't committed yet when we looked
         lookups.append(name)
-        return None if len(lookups) == 1 else active_host_id(db, name)
+        return None if len(lookups) == 1 else find_active_host_id(db, name)
 
-    monkeypatch.setattr("transect.api.active_host_id", missed_the_first_time)
+    monkeypatch.setattr("transect.api.find_active_host_id", missed_the_first_time)
     r = client.post("/api/hosts", json={"host": "example.com"})
     assert r.status_code == 409  # the unique index caught it on insert
     assert r.json()["detail"] == f"Host already exists with id {host_id}"
