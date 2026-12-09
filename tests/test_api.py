@@ -1,4 +1,5 @@
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import UTC, datetime, timedelta
 
@@ -8,14 +9,14 @@ from pydantic import BaseModel
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 
-from transect.api import app, delete_host, get_active_host, get_db
+from transect.api import app, delete_host, get_active_host, get_db, load_checks
 from transect.auth import create_api_key, record_use
 from transect.checks import REGISTRY
 from transect.checks.base import Check, CheckResult
 from transect.db import ApiKey, Host, HostCheck, SavedResult
 from transect.logs import RESULTS_LOGGER
 from transect.results import save_runs
-from transect.runner import CheckRun
+from transect.runner import CheckRun, run_configured_check
 
 HTTPS = {"config": {"scheme": "https"}}  # smallest valid status_code body
 
@@ -359,6 +360,27 @@ def test_run_one_check_on_missing_or_deleted_host(client, echo_host):
 
 def unreachable_database(db, runs):
     raise OperationalError("insert", {}, ConnectionRefusedError("server down"))
+
+@pytest.mark.parametrize("path", ["/run", f"/checks/{_EchoCheck.name}/run"])
+def test_run_endpoints_keep_database_calls_off_the_event_loop(client, echo_host, monkeypatch, path):
+    threads = {}  # what ran -> the thread it ran on
+
+    def on_thread(name, function):
+        def wrapper(*args):
+            threads[name] = threading.get_ident()
+            return function(*args)
+        return wrapper
+
+    async def on_loop(*args):  # checks run on the event loop
+        threads["check"] = threading.get_ident()
+        return await run_configured_check(*args)
+
+    monkeypatch.setattr("transect.api.load_checks", on_thread("load", load_checks))
+    monkeypatch.setattr("transect.api.save_runs", on_thread("save", save_runs))
+    monkeypatch.setattr("transect.api.run_configured_check", on_loop)
+    assert client.post(f"/api/hosts/{echo_host}{path}?save=true").status_code == 200
+    assert set(threads) == {"load", "check", "save"}
+    assert threads["load"] != threads["check"] and threads["save"] != threads["check"]
 
 @pytest.mark.parametrize("path", ["/run", f"/checks/{_EchoCheck.name}/run"])
 def test_failed_save_is_a_503(client, db, echo_host, monkeypatch, caplog, path):

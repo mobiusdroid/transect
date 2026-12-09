@@ -16,6 +16,7 @@ from fastapi import (
     Response,
     status,
 )
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from pydantic import AfterValidator, ValidationError
 from sqlalchemy import func, select, update
@@ -93,16 +94,38 @@ def get_active_check(db: Session, host_id: int, check_name: str) -> HostCheck:
         raise HTTPException(status_code=404, detail="Check not found for this host")
     return db_item
 
-async def run_checks(db: Session, host: Host, checks: list[HostCheck], save: bool) -> list[CheckRun]:
-    """Run checks on a host at once, log each result if TRANSECT_LOG_RESULTS is on, then save them all if 'save'.
+def get_active_checks(db: Session, host_id: int) -> list[HostCheck]:
+    """Return the host's checks that haven't been deleted, by name."""
+    return list(db.scalars(select(HostCheck)
+                           .where(HostCheck.host_id == host_id, HostCheck.deleted_at.is_(None))
+                           .order_by(HostCheck.check_name)))
+
+def load_checks(db: Session, host_id: int, check_name: str | None) -> tuple[str, list[tuple[str, dict]]]:
+    """Return the host's name and (name, config) for one of its checks, or all if 'check_name' is None.
+
+    404 if the host or check isn't there. Blocking: run_checks calls it in a worker thread.
+    """
+    host = get_active_host(db, host_id)
+    checks = get_active_checks(db, host_id) if check_name is None else [get_active_check(db, host_id, check_name)]
+    configured = [(check.check_name, check.config) for check in checks]
+    host_name = host.host
+    # end the transaction, returning its connection to the pool while checks run (up to CHECK_TIMEOUT);
+    # this expires 'host' and 'checks', so only the plain copies above are returned
+    db.rollback()
+    return host_name, configured
+
+async def run_checks(db: Session, host_id: int, check_name: str | None, save: bool) -> list[CheckRun]:
+    """Run one of a host's checks, or all at once if 'check_name' is None, and return the runs.
+
+    Logs each result if TRANSECT_LOG_RESULTS is on, then saves them all if 'save'.
+
+    The database calls are blocking, so they run in FastAPI's thread pool, as sync routes do; on the event
+    loop they would hold up every other request, for up to the pool timeout when no connection is free.
+    The session is only ever used by one thread at a time.
 
     Results are logged before saving, so the log still has them if the save fails. A failed save is a 503.
     """
-    host_id, host_name = host.id, host.host
-    configured = [(check.check_name, check.config) for check in checks]
-    # end the transaction, returning its connection to the pool while checks run (up to CHECK_TIMEOUT);
-    # this expires 'host' and 'checks', so only the copies above are used from here on
-    db.rollback()
+    host_name, configured = await run_in_threadpool(load_checks, db, host_id, check_name)
     runs = await asyncio.gather(*(run_configured_check(host_id, host_name, name, config)
                                   for name, config in configured))
     if result_log.isEnabledFor(logging.INFO):
@@ -112,7 +135,7 @@ async def run_checks(db: Session, host: Host, checks: list[HostCheck], save: boo
     if not save:
         return runs
     try:
-        save_runs(db, runs)
+        await run_in_threadpool(save_runs, db, runs)
     except DBAPIError as e:
         log.error("saving results failed", extra={"fields": {
             "host_id": host_id, "results": len(runs), "error": describe(e)}})
@@ -249,9 +272,7 @@ def get_host_check_results(host_id: int, check_name: str, params: Annotated[Resu
 def get_host_checks(host_id: int, db: Session = Depends(get_db)):
     """List a host's checks. Checks whose module was removed are included with available=false."""
     get_active_host(db, host_id)
-    return db.query(HostCheck).filter(
-        HostCheck.host_id == host_id, HostCheck.deleted_at.is_(None)
-    ).order_by(HostCheck.check_name).all()
+    return get_active_checks(db, host_id)
 
 @api.get("/hosts/{host_id}/checks/{check_name}", response_model=HostCheckResponse)
 def get_host_check(host_id: int, check_name: str, db: Session = Depends(get_db)):
@@ -273,11 +294,7 @@ async def run_host_checks(host_id: int, save: Save = False, db: Session = Depend
 
     Failed checks still return 200, with 'error' set, and are saved too. Checks whose module was removed are included as errors. With save=true, returns 503 if the results couldn't be saved.
     """
-    host = get_active_host(db, host_id)
-    checks = db.query(HostCheck).filter(
-        HostCheck.host_id == host_id, HostCheck.deleted_at.is_(None)
-    ).order_by(HostCheck.check_name).all()
-    return await run_checks(db, host, checks, save)
+    return await run_checks(db, host_id, None, save)
 
 @api.post("/hosts/{host_id}/checks/{check_name}/run", response_model=CheckRun, responses=RUN_RESPONSES)
 async def run_host_check(host_id: int, check_name: str, save: Save = False, db: Session = Depends(get_db)):
@@ -285,9 +302,7 @@ async def run_host_check(host_id: int, check_name: str, save: Save = False, db: 
 
     A failed check still returns 200, with 'error' set, and is saved too, as is a check whose module was removed. With save=true, returns 503 if the result couldn't be saved.
     """
-    host = get_active_host(db, host_id)
-    check = get_active_check(db, host_id, check_name)
-    [run] = await run_checks(db, host, [check], save)
+    [run] = await run_checks(db, host_id, check_name, save)
     return run
 
 @api.put("/hosts/{host_id}/checks/{check_name}", response_model=HostCheckResponse)
