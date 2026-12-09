@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated
@@ -101,6 +102,18 @@ def get_active_host(db: Session, host_id: int, lock: bool = False) -> Host:
         raise HTTPException(status_code=404, detail="Host not found")
     return host
 
+def active_host_id(db: Session, name: str) -> int | None:
+    """Return the ID of the active host with this name, or None if there isn't one."""
+    return db.scalar(select(Host.id).where(Host.host == name, Host.deleted_at.is_(None)))
+
+def host_exists(host_id: int | None) -> HTTPException:
+    """The 409 for a host name that's taken, naming the host that has it.
+
+    The ID is None only if that host was deleted between the conflict and looking it up.
+    """
+    return HTTPException(status_code=409, detail="Host already exists" if host_id is None
+                         else f"Host already exists with id {host_id}")
+
 def get_active_check(db: Session, host_id: int, check_name: str) -> HostCheck:
     """Return the host's check, or 404 if it isn't configured or was deleted."""
     check = db.get(HostCheck, (host_id, check_name))
@@ -108,13 +121,13 @@ def get_active_check(db: Session, host_id: int, check_name: str) -> HostCheck:
         raise HTTPException(status_code=404, detail="Check not found for this host")
     return check
 
-def get_active_checks(db: Session, host_id: int) -> list[HostCheck]:
+def get_active_checks(db: Session, host_id: int) -> Sequence[HostCheck]:
     """Return the host's checks that haven't been deleted, by name."""
-    return list(db.scalars(select(HostCheck)
-                           .where(HostCheck.host_id == host_id, HostCheck.deleted_at.is_(None))
-                           .order_by(HostCheck.check_name)))
+    return db.scalars(select(HostCheck)
+                      .where(HostCheck.host_id == host_id, HostCheck.deleted_at.is_(None))
+                      .order_by(HostCheck.check_name)).all()
 
-def load_checks(db: Session, host_id: int, check_name: str | None) -> tuple[str, list[tuple[str, dict]]]:
+def load_checks(db: Session, host_id: int, *, check_name: str | None = None) -> tuple[str, list[tuple[str, dict]]]:
     """Return the host's name and (name, config) for one of its checks, or all if 'check_name' is None.
 
     404 if the host or check isn't there. Blocking: run_checks calls it in a worker thread.
@@ -128,7 +141,7 @@ def load_checks(db: Session, host_id: int, check_name: str | None) -> tuple[str,
     db.rollback()
     return host_name, configured
 
-async def run_checks(db: Session, host_id: int, check_name: str | None, save: bool) -> list[CheckRun]:
+async def run_checks(db: Session, host_id: int, *, check_name: str | None = None, save: bool) -> list[CheckRun]:
     """Run one of a host's checks, or all at once if 'check_name' is None, and return the runs.
 
     Logs each result if TRANSECT_LOG_RESULTS is on, then saves them all if 'save'.
@@ -139,7 +152,7 @@ async def run_checks(db: Session, host_id: int, check_name: str | None, save: bo
 
     Results are logged before saving, so the log still has them if the save fails. A failed save is a 503.
     """
-    host_name, configured = await run_in_threadpool(load_checks, db, host_id, check_name)
+    host_name, configured = await run_in_threadpool(load_checks, db, host_id, check_name=check_name)
     runs = await asyncio.gather(*(run_configured_check(host_id, host_name, name, config)
                                   for name, config in configured))
     if result_log.isEnabledFor(logging.INFO):
@@ -241,16 +254,16 @@ def get_hosts(db: DB):
 @api.post("/hosts", response_model=HostResponse, status_code=201)
 def create_host(body: HostCreate, db: DB):
     """Create a new host (a DNS name or IP address). URLs and host:port are rejected with 422."""
-    existing = db.scalar(select(Host).where(Host.host == body.host, Host.deleted_at.is_(None)))
-    if existing is not None:
-        raise HTTPException(status_code=409, detail=f"Host already exists with id {existing.id}")
+    existing_id = active_host_id(db, body.host)
+    if existing_id is not None:
+        raise host_exists(existing_id)
     host = Host(host=body.host)
     db.add(host)
     try:
         db.commit()
     except IntegrityError:  # another request added the same host after the check above
         db.rollback()
-        raise HTTPException(status_code=409, detail="Host already exists") from None
+        raise host_exists(active_host_id(db, body.host)) from None
     db.refresh(host)
     return host
 
@@ -265,7 +278,7 @@ def delete_host(host_id: int, db: DB):
                .values(deleted_at=func.now()))
     db.commit()
 
-# need an endpoint to bulk remove a check from all hosts and one to add a check to all hosts
+# TODO: endpoints to add a check to every host, and to remove a check from every host
 
 @api.get("/hosts/{host_id}/results", response_model=list[CheckRun])
 def get_host_results(host_id: int, params: Annotated[ResultsQuery, Depends()], db: DB):
@@ -313,7 +326,7 @@ async def run_host_checks(host_id: int, db: DB, save: Save = False):
 
     Failed checks still return 200, with 'error' set, and are saved too. Checks whose module was removed are included as errors. With save=true, returns 503 if the results couldn't be saved.
     """
-    return await run_checks(db, host_id, None, save)
+    return await run_checks(db, host_id, save=save)
 
 @api.post("/hosts/{host_id}/checks/{check_name}/run", response_model=CheckRun, responses=RUN_RESPONSES)
 async def run_host_check(host_id: int, check_name: str, db: DB, save: Save = False):
@@ -321,7 +334,7 @@ async def run_host_check(host_id: int, check_name: str, db: DB, save: Save = Fal
 
     A failed check still returns 200, with 'error' set, and is saved too, as is a check whose module was removed. With save=true, returns 503 if the result couldn't be saved.
     """
-    [run] = await run_checks(db, host_id, check_name, save)
+    [run] = await run_checks(db, host_id, check_name=check_name, save=save)
     return run
 
 @api.put("/hosts/{host_id}/checks/{check_name}", response_model=HostCheckResponse)
