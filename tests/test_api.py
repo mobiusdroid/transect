@@ -1,18 +1,21 @@
 import logging
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 
-from transect.api import app, get_db
+from transect.api import app, delete_host, get_active_host, get_db
 from transect.auth import create_api_key, record_use
 from transect.checks import REGISTRY
 from transect.checks.base import Check, CheckResult
 from transect.db import ApiKey, Host, HostCheck, SavedResult
 from transect.logs import RESULTS_LOGGER
+from transect.results import save_runs
+from transect.runner import CheckRun
 
 HTTPS = {"config": {"scheme": "https"}}  # smallest valid status_code body
 
@@ -183,6 +186,75 @@ def test_check_whose_module_was_removed(client, db, host_id):
     assert client.get(f"/api/hosts/{host_id}/checks/removed_check").json()["available"] is False
     assert client.put(f"/api/hosts/{host_id}/checks/removed_check", json={}).status_code == 404
     assert client.delete(f"/api/hosts/{host_id}/checks/removed_check").status_code == 204  # can still clean it up
+
+def test_deleting_a_host_deletes_its_checks(client, db, host_id):
+    client.put(f"/api/hosts/{host_id}/checks/status_code", json=HTTPS)
+    client.put(f"/api/hosts/{host_id}/checks/ports", json={"config": {"ports": [443]}})
+    assert client.delete(f"/api/hosts/{host_id}").status_code == 204
+    with db() as session:
+        checks = session.scalars(select(HostCheck).where(HostCheck.host_id == host_id)).all()
+    assert len(checks) == 2
+    assert all(check.deleted_at is not None for check in checks)  # soft-deleted, not removed
+
+# The race tests hold a host's lock in one session, as a request in progress would, and send requests from
+# other threads. Without the lock those requests finish at once; with it they wait until it's released.
+
+WAIT = 0.5  # seconds; ample for an unblocked request to finish, so one still running is waiting for the lock
+
+def blocked(future) -> bool:
+    """True if the background request is still running after WAIT seconds."""
+    return not wait([future], timeout=WAIT).done
+
+@pytest.fixture
+def background():
+    """A thread pool for requests that will wait on a lock. Shut down (waiting for them) after host_lock."""
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        yield pool
+
+@pytest.fixture
+def host_lock(db, host_id, background):
+    """A session holding host_id's row lock; commit() releases it. Depends on 'background' so it's released
+    before the pool waits for its threads, which would otherwise wait forever."""
+    session = db()
+    get_active_host(session, host_id, lock=True)
+    yield session
+    session.rollback()
+    session.close()
+
+def test_concurrent_puts_of_a_new_check_take_turns(client, host_id, host_lock, background):
+    url = f"/api/hosts/{host_id}/checks/status_code"
+    puts = [background.submit(client.put, url, json=HTTPS) for _ in range(2)]
+    assert all(blocked(put) for put in puts)
+    host_lock.commit()
+    # one creates the check and the other replaces it; without the lock, both insert and one is a 500
+    assert sorted(put.result(timeout=10).status_code for put in puts) == [200, 201]
+
+def test_put_waiting_on_a_host_being_deleted_is_a_404(client, db, host_id, host_lock, background):
+    put = background.submit(client.put, f"/api/hosts/{host_id}/checks/status_code", json=HTTPS)
+    assert blocked(put)
+    delete_host(host_id, host_lock)  # what DELETE /api/hosts/{host_id} runs, in the session holding the lock
+    assert put.result(timeout=10).status_code == 404
+    with db() as session:  # the deleted host wasn't given a check
+        assert session.scalars(select(HostCheck).where(HostCheck.host_id == host_id)).all() == []
+
+def test_delete_waiting_on_a_put_deletes_the_new_check(client, db, host_id, host_lock, background):
+    # a check inserted but not yet committed, as by a PUT in progress
+    host_lock.add(HostCheck(host_id=host_id, check_name="status_code", config={"scheme": "https"}))
+    host_lock.flush()
+    delete = background.submit(client.delete, f"/api/hosts/{host_id}")
+    assert blocked(delete)
+    host_lock.commit()
+    assert delete.result(timeout=10).status_code == 204
+    with db() as session:  # without the lock, the delete wouldn't see the new check and would leave it active
+        assert session.get(HostCheck, (host_id, "status_code")).deleted_at is not None
+
+def test_saving_results_is_not_blocked_by_the_host_lock(db, host_id, host_lock):
+    run = CheckRun(host_id=host_id, host="example.com", check_name="status_code",
+                   started_at=datetime.now(UTC), duration_ms=1.0)
+    with db() as session:
+        session.execute(text("SET LOCAL lock_timeout = '1s'"))  # raise OperationalError, rather than wait
+        save_runs(session, [run])
+        assert session.scalar(select(func.count()).select_from(SavedResult)) == 1
 
 class _EchoConfig(BaseModel):
     greeting: str = "hi"
