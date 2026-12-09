@@ -35,10 +35,9 @@ extend-exclude = ["src/transect/migrations/versions"]  # generated, and shouldn'
 
 [tool.ruff.lint]
 ignore = [
-    "B008",  # FastAPI's Depends() in argument defaults is intended
     "D107",  # __init__ arguments are described in the class docstring
 ]
-extend-select = ["D"]
+extend-select = ["B", "D"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"

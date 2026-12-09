@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from transect.api import (
     app,
@@ -395,6 +396,15 @@ def test_run_one_check_on_missing_or_deleted_host(client, echo_host):
 def unreachable_database(db, runs):
     raise OperationalError("insert", {}, ConnectionRefusedError("server down"))
 
+# what the database being unavailable raises, and how describe() logs it
+DATABASE_DOWN = [
+    pytest.param(OperationalError("SQL", {}, ConnectionRefusedError("server down")),
+                 "ConnectionRefusedError: server down", id="driver-error"),
+    # no pooled connection free within the pool timeout; not a DBAPIError
+    pytest.param(PoolTimeoutError("QueuePool limit of size 5 overflow 10 reached"),
+                 "TimeoutError: QueuePool limit of size 5 overflow 10 reached", id="pool-timeout"),
+]
+
 @pytest.mark.parametrize("path", ["/run", f"/checks/{_EchoCheck.name}/run"])
 def test_run_endpoints_keep_database_calls_off_the_event_loop(client, echo_host, monkeypatch, path):
     threads = {}  # what ran -> the thread it ran on
@@ -417,13 +427,17 @@ def test_run_endpoints_keep_database_calls_off_the_event_loop(client, echo_host,
     assert threads["load"] != threads["check"] and threads["save"] != threads["check"]
 
 @pytest.mark.parametrize("path", ["/run", f"/checks/{_EchoCheck.name}/run"])
-def test_failed_save_is_a_503(client, db, echo_host, monkeypatch, caplog, path):
-    monkeypatch.setattr("transect.api.save_runs", unreachable_database)
+@pytest.mark.parametrize("error, logged", DATABASE_DOWN)
+def test_failed_save_is_a_503(client, db, echo_host, monkeypatch, caplog, path, error, logged):
+    def unavailable(db, runs):
+        raise error
+
+    monkeypatch.setattr("transect.api.save_runs", unavailable)
     r = client.post(f"/api/hosts/{echo_host}{path}?save=true")
     assert r.status_code == 503
     assert r.json() == {"detail": "Checks ran, but their results couldn't be saved"}
     failure = next(rec for rec in caplog.records if rec.getMessage() == "saving results failed")
-    assert failure.fields["error"] == "ConnectionRefusedError: server down"
+    assert failure.fields["error"] == logged
 
 @pytest.mark.parametrize("path", ["/run", f"/checks/{_EchoCheck.name}/run"])
 @pytest.mark.parametrize("query", ["", "?save=false", "?save=0"])
@@ -629,16 +643,17 @@ def test_health_is_public_and_checks_the_database(anon_client):
     assert r.status_code == 200
     assert r.json() == {"status": "ok"}
 
-def test_health_is_a_503_when_the_database_is_down(anon_client, caplog):
-    class Unreachable:
+@pytest.mark.parametrize("error, logged", DATABASE_DOWN)
+def test_health_is_a_503_when_the_database_is_down(anon_client, caplog, error, logged):
+    class Unavailable:
         def execute(self, statement):
-            raise OperationalError("SELECT 1", {}, ConnectionRefusedError("server down"))
+            raise error
 
-    app.dependency_overrides[get_db] = Unreachable  # anon_client clears the overrides afterwards
+    app.dependency_overrides[get_db] = Unavailable  # anon_client clears the overrides afterwards
     r = anon_client.get("/health")
     assert r.status_code == 503
     assert r.json() == {"detail": "Database unavailable"}
-    assert "ConnectionRefusedError: server down" in caplog.records[-1].fields["error"]
+    assert caplog.records[-1].fields["error"] == logged
 
 def test_valid_key_is_accepted(anon_client, token):
     r = anon_client.get("/api/hosts", headers={"Authorization": f"Bearer {token}"})

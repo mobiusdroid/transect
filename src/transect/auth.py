@@ -10,8 +10,9 @@ import hmac
 import logging
 import secrets
 from datetime import UTC, datetime, timedelta
+from typing import Annotated
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
@@ -54,8 +55,8 @@ def create_api_key(db: Session, name: str) -> tuple[ApiKey, str]:
 
 
 def require_api_key(request: Request,
-                    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
-                    db: Session = Depends(get_db)) -> ApiKey:
+                    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+                    db: Annotated[Session, Depends(get_db)]) -> ApiKey:
     """Return the request's API key, or raise 401. Records the time of use, to within LAST_USED_RESOLUTION.
 
     Logs the key ID on rejection, never the token.
@@ -65,7 +66,7 @@ def require_api_key(request: Request,
             "reason": reason, "key_id": key_id, "method": request.method, "path": request.url.path,
             "client": request.client.host if request.client else None,
         }})
-        return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing API key",
+        return HTTPException(status_code=401, detail="Invalid or missing API key",
                              headers={"WWW-Authenticate": "Bearer"})
 
     if credentials is None:

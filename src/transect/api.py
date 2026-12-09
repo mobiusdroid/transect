@@ -14,13 +14,13 @@ from fastapi import (
     HTTPException,
     Query,
     Response,
-    status,
 )
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from pydantic import AfterValidator, ValidationError
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
 from transect.auth import require_api_key
@@ -62,6 +62,13 @@ app = FastAPI(lifespan=lifespan)
 # every /api route needs an API key; routes outside it (just /health for now) are public
 api = APIRouter(prefix="/api", dependencies=[Depends(require_api_key)])
 
+# the request's database session; FastAPI gives every parameter of a request the same one
+DB = Annotated[Session, Depends(get_db)]
+
+# the database can't be reached: a driver error, or no pooled connection free within the pool timeout
+# (SQLAlchemy's own TimeoutError, which isn't a DBAPIError)
+DATABASE_UNAVAILABLE = (DBAPIError, PoolTimeoutError)
+
 def first_example(schema: dict) -> dict:
     """Return a JSON schema's first example, or {} if it has none (missing or an empty list)."""
     return (schema.get("examples") or [{}])[0]
@@ -89,17 +96,17 @@ def get_active_host(db: Session, host_id: int, lock: bool = False) -> Host:
     query = select(Host).where(Host.id == host_id, Host.deleted_at.is_(None))
     if lock:
         query = query.with_for_update(key_share=True)
-    db_item = db.scalar(query)
-    if db_item is None:
+    host = db.scalar(query)
+    if host is None:
         raise HTTPException(status_code=404, detail="Host not found")
-    return db_item
+    return host
 
 def get_active_check(db: Session, host_id: int, check_name: str) -> HostCheck:
     """Return the host's check, or 404 if it isn't configured or was deleted."""
-    db_item = db.get(HostCheck, (host_id, check_name))
-    if db_item is None or db_item.deleted_at is not None:
+    check = db.get(HostCheck, (host_id, check_name))
+    if check is None or check.deleted_at is not None:
         raise HTTPException(status_code=404, detail="Check not found for this host")
-    return db_item
+    return check
 
 def get_active_checks(db: Session, host_id: int) -> list[HostCheck]:
     """Return the host's checks that haven't been deleted, by name."""
@@ -143,7 +150,7 @@ async def run_checks(db: Session, host_id: int, check_name: str | None, save: bo
         return runs
     try:
         await run_in_threadpool(save_runs, db, runs)
-    except DBAPIError as e:
+    except DATABASE_UNAVAILABLE as e:
         log.error("saving results failed", extra={"fields": {
             "host_id": host_id, "results": len(runs), "error": describe(e)}})
         raise HTTPException(status_code=503, detail="Checks ran, but their results couldn't be saved") from None
@@ -206,11 +213,11 @@ def query_results(db: Session, host: Host, params: ResultsQuery, check_name: str
     ]
 
 @app.get("/health", responses={503: {"description": "The database can't be reached"}})
-def health(db: Session = Depends(get_db)):
+def health(db: DB):
     """Report whether the API is up and can reach its database. Public, for load balancers and container health checks."""
     try:
         db.execute(select(1))
-    except DBAPIError as e:
+    except DATABASE_UNAVAILABLE as e:
         log.warning("health check failed", extra={"fields": {"error": describe(e)}})
         raise HTTPException(status_code=503, detail="Database unavailable") from None
     return {"status": "ok"}
@@ -226,32 +233,32 @@ def get_checks():
     return checks
 
 @api.get("/hosts", response_model=list[HostResponse])
-def get_hosts(db: Session = Depends(get_db)):
+def get_hosts(db: DB):
     """List all active (not deleted) hosts, by ID."""
     # without an ORDER BY, Postgres returns rows in whatever order it finds them, which changes as rows are updated
     return db.scalars(select(Host).where(Host.deleted_at.is_(None)).order_by(Host.id)).all()
 
-@api.post("/hosts", response_model=HostResponse, status_code=status.HTTP_201_CREATED)
-def create_host(host: HostCreate, db: Session = Depends(get_db)):
+@api.post("/hosts", response_model=HostResponse, status_code=201)
+def create_host(body: HostCreate, db: DB):
     """Create a new host (a DNS name or IP address). URLs and host:port are rejected with 422."""
-    existing = db.scalar(select(Host).where(Host.host == host.host, Host.deleted_at.is_(None)))
+    existing = db.scalar(select(Host).where(Host.host == body.host, Host.deleted_at.is_(None)))
     if existing is not None:
         raise HTTPException(status_code=409, detail=f"Host already exists with id {existing.id}")
-    db_item = Host(host=host.host)
-    db.add(db_item)
+    host = Host(host=body.host)
+    db.add(host)
     try:
         db.commit()
     except IntegrityError:  # another request added the same host after the check above
         db.rollback()
-        raise HTTPException(status_code=409, detail="Host already exists")
-    db.refresh(db_item)
-    return db_item
+        raise HTTPException(status_code=409, detail="Host already exists") from None
+    db.refresh(host)
+    return host
 
-@api.delete("/hosts/{host_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_host(host_id: int, db: Session = Depends(get_db)):
+@api.delete("/hosts/{host_id}", status_code=204)
+def delete_host(host_id: int, db: DB):
     """Soft-delete a host and its checks by the host's ID. The rows are kept so IDs are never reused."""
-    db_item = get_active_host(db, host_id, lock=True)  # waits for any PUT on its checks to finish
-    db_item.deleted_at = func.now()
+    host = get_active_host(db, host_id, lock=True)  # waits for any PUT on its checks to finish
+    host.deleted_at = func.now()
     # in the same transaction, so nothing that reads host_checks sees active checks on a deleted host
     db.execute(update(HostCheck)
                .where(HostCheck.host_id == host_id, HostCheck.deleted_at.is_(None))
@@ -261,7 +268,7 @@ def delete_host(host_id: int, db: Session = Depends(get_db)):
 # need an endpoint to bulk remove a check from all hosts and one to add a check to all hosts
 
 @api.get("/hosts/{host_id}/results", response_model=list[CheckRun])
-def get_host_results(host_id: int, params: Annotated[ResultsQuery, Depends()], db: Session = Depends(get_db)):
+def get_host_results(host_id: int, params: Annotated[ResultsQuery, Depends()], db: DB):
     """List a host's saved results for all its checks, including checks since deleted.
 
     With no times given, returns the newest results, newest first. With start_at, returns results from that time on, oldest first; with end_at, results before that time, newest first. With both, returns results in that range, oldest first. limit caps the count either way.
@@ -272,8 +279,7 @@ def get_host_results(host_id: int, params: Annotated[ResultsQuery, Depends()], d
     return query_results(db, host, params)
 
 @api.get("/hosts/{host_id}/checks/{check_name}/results", response_model=list[CheckRun])
-def get_host_check_results(host_id: int, check_name: str, params: Annotated[ResultsQuery, Depends()],
-                           db: Session = Depends(get_db)):
+def get_host_check_results(host_id: int, check_name: str, params: Annotated[ResultsQuery, Depends()], db: DB):
     """List a host's saved results for one check. History is kept after the check is deleted.
 
     Times and ordering work as for all of a host's results. An unknown check name returns an empty list.
@@ -282,13 +288,13 @@ def get_host_check_results(host_id: int, check_name: str, params: Annotated[Resu
     return query_results(db, host, params, check_name)
 
 @api.get("/hosts/{host_id}/checks", response_model=list[HostCheckResponse])
-def get_host_checks(host_id: int, db: Session = Depends(get_db)):
+def get_host_checks(host_id: int, db: DB):
     """List a host's checks. Checks whose module was removed are included with available=false."""
     get_active_host(db, host_id)
     return get_active_checks(db, host_id)
 
 @api.get("/hosts/{host_id}/checks/{check_name}", response_model=HostCheckResponse)
-def get_host_check(host_id: int, check_name: str, db: Session = Depends(get_db)):
+def get_host_check(host_id: int, check_name: str, db: DB):
     """Return one of a host's checks. A check whose module was removed is returned with available=false."""
     get_active_host(db, host_id)
     return get_active_check(db, host_id, check_name)
@@ -302,7 +308,7 @@ Save = Annotated[bool, Query(
 )]
 
 @api.post("/hosts/{host_id}/run", response_model=list[CheckRun], responses=RUN_RESPONSES)
-async def run_host_checks(host_id: int, save: Save = False, db: Session = Depends(get_db)):
+async def run_host_checks(host_id: int, db: DB, save: Save = False):
     """Run every check on a host once, right now, at the same time. With save=true, the results are saved.
 
     Failed checks still return 200, with 'error' set, and are saved too. Checks whose module was removed are included as errors. With save=true, returns 503 if the results couldn't be saved.
@@ -310,7 +316,7 @@ async def run_host_checks(host_id: int, save: Save = False, db: Session = Depend
     return await run_checks(db, host_id, None, save)
 
 @api.post("/hosts/{host_id}/checks/{check_name}/run", response_model=CheckRun, responses=RUN_RESPONSES)
-async def run_host_check(host_id: int, check_name: str, save: Save = False, db: Session = Depends(get_db)):
+async def run_host_check(host_id: int, check_name: str, db: DB, save: Save = False):
     """Run one of a host's checks once, right now. With save=true, the result is saved.
 
     A failed check still returns 200, with 'error' set, and is saved too, as is a check whose module was removed. With save=true, returns 503 if the result couldn't be saved.
@@ -320,7 +326,7 @@ async def run_host_check(host_id: int, check_name: str, save: Save = False, db: 
 
 @api.put("/hosts/{host_id}/checks/{check_name}", response_model=HostCheckResponse)
 def put_host_check(host_id: int, check_name: str, body: Annotated[CheckPut, Body(openapi_examples=check_examples())],
-                   response: Response, db: Session = Depends(get_db)):
+                   db: DB, response: Response):
     """Add a check to a host, or replace its settings. Returns 201 if created, 200 if replaced."""
     # validate before taking the lock, so a bad request never holds it
     cls = REGISTRY.get(check_name)
@@ -330,31 +336,30 @@ def put_host_check(host_id: int, check_name: str, body: Annotated[CheckPut, Body
         config = cls.Config.model_validate(body.config, extra="forbid")
     except ValidationError as e:
         errors = e.errors(include_url=False, include_context=False)
-        raise HTTPException(
-            status_code=422, detail=[{**err, "loc": ["body", "config", *err["loc"]]} for err in errors]
-        )
+        # located under the request body, as FastAPI does for errors it finds itself
+        raise RequestValidationError([{**err, "loc": ("body", "config", *err["loc"])} for err in errors]) from None
 
     # locked, so two PUTs to this host can't both see no row and both insert one, and a host deleted
     # meanwhile can't be left with an active check
     get_active_host(db, host_id, lock=True)
-    db_item = db.get(HostCheck, (host_id, check_name))
-    created = db_item is None or db_item.deleted_at is not None
-    if db_item is None:
-        db_item = HostCheck(host_id=host_id, check_name=check_name)
-        db.add(db_item)
-    db_item.config = config.model_dump(mode="json")
-    db_item.deleted_at = None
+    check = db.get(HostCheck, (host_id, check_name))
+    created = check is None or check.deleted_at is not None
+    if check is None:
+        check = HostCheck(host_id=host_id, check_name=check_name)
+        db.add(check)
+    check.config = config.model_dump(mode="json")
+    check.deleted_at = None
     db.commit()
-    db.refresh(db_item)
-    response.status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
-    return db_item
+    db.refresh(check)
+    response.status_code = 201 if created else 200
+    return check
 
-@api.delete("/hosts/{host_id}/checks/{check_name}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_host_check(host_id: int, check_name: str, db: Session = Depends(get_db)):
+@api.delete("/hosts/{host_id}/checks/{check_name}", status_code=204)
+def delete_host_check(host_id: int, check_name: str, db: DB):
     """Stop running a check on a host. Works even if the check's module was removed; results history is kept."""
     get_active_host(db, host_id, lock=True)  # every change to a host's checks holds its lock, see get_active_host
-    db_item = get_active_check(db, host_id, check_name)
-    db_item.deleted_at = func.now()
+    check = get_active_check(db, host_id, check_name)
+    check.deleted_at = func.now()
     db.commit()
 
 app.include_router(api)
