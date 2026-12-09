@@ -139,7 +139,7 @@ class ResultsQuery:
 
 # --- Helpers: hosts ---
 
-def get_active_host(db: Session, host_id: int, lock: bool = False) -> Host:
+def get_active_host(db: Session, host_id: int, *, lock: bool = False) -> Host:
     """Return the host, or 404 if it doesn't exist or was deleted.
 
     With 'lock', the host's row stays locked until the transaction ends (FOR NO KEY UPDATE), so requests
@@ -231,7 +231,8 @@ async def run_checks(db: Session, host_id: int, *, check_name: str | None = None
 
 # --- Helpers: results ---
 
-def query_results(db: Session, host: Host, params: ResultsQuery, check_name: str | None = None) -> list[CheckRun]:
+def query_results(db: Session, host: Host, params: ResultsQuery, *,
+                  check_name: str | None = None) -> list[CheckRun]:
     """Read a host's saved results, oldest first from start_at if it's set, otherwise newest first."""
     query = select(SavedResult).where(SavedResult.host_id == host.id)
     if check_name is not None:
@@ -406,7 +407,7 @@ def get_host_check_results(host_id: int, check_name: str, params: Annotated[Resu
     Times and ordering work as for all of a host's results. An unknown check name returns an empty list.
     """
     host = get_active_host(db, host_id)
-    return query_results(db, host, params, check_name)
+    return query_results(db, host, params, check_name=check_name)
 
 
 app.include_router(api)
