@@ -1,6 +1,5 @@
 """The HTTP API: manage hosts and their checks, run checks and save their results, and read saved results."""
 import asyncio
-import json
 import logging
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
@@ -38,6 +37,7 @@ from transect.db import (
     get_db,
     get_engine,
 )
+from transect.docs import add_curl_examples, check_examples
 from transect.logs import RESULTS_LOGGER, setup_logging_from_settings
 from transect.results import describe, save_runs
 from transect.runner import CheckRun, run_configured_check
@@ -46,6 +46,8 @@ from transect.settings import get_settings
 log = logging.getLogger(__name__)
 result_log = logging.getLogger(RESULTS_LOGGER)  # its own logger, so results can be switched on and routed apart
 
+
+# --- App ---
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -63,6 +65,9 @@ app = FastAPI(lifespan=lifespan)
 # every /api route needs an API key; routes outside it (just /health for now) are public
 api = APIRouter(prefix="/api", dependencies=[Depends(require_api_key)])
 
+
+# --- Shared parameters and constants ---
+
 # the request's database session; FastAPI gives every parameter of a request the same one
 DB = Annotated[Session, Depends(get_db)]
 
@@ -70,21 +75,51 @@ DB = Annotated[Session, Depends(get_db)]
 # (SQLAlchemy's own TimeoutError, which isn't a DBAPIError)
 DATABASE_UNAVAILABLE = (DBAPIError, PoolTimeoutError)
 
-def first_example(schema: dict) -> dict:
-    """Return a JSON schema's first example, or {} if it has none (missing or an empty list)."""
-    return (schema.get("examples") or [{}])[0]
+# off by default, so trying a check doesn't add to its history; a scheduler recording results passes save=true
+Save = Annotated[bool, Query(
+    description="Save the results to the database, so the results endpoints return them. "
+                "Off by default; results are returned either way, and logged if TRANSECT_LOG_RESULTS is on.",
+)]
 
-def check_examples() -> dict:
-    """Build one request body example per installed check for the API docs, from each Config's schema.
+RUN_RESPONSES = {503: {"description": "The checks ran, but their results couldn't be saved (only with save=true)"}}
 
-    A Config with no examples, or an empty list, gets an empty config rather than stopping the app loading.
-    """
-    return {
-        name: {"summary": name, "value": {
-            "config": first_example(cls.Config.model_json_schema()),
-        }}
-        for name, cls in sorted(REGISTRY.items())
-    }
+def as_utc(value: datetime) -> datetime:
+    """Treat a time given without a timezone as UTC."""
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+Timestamp = Annotated[datetime, AfterValidator(as_utc)]
+
+TIME_FORMAT = (
+    "A date (`2026-11-10`) or date and time (`2026-11-10T04:05`, `2026-11-10T04:05:40Z`). "
+    "Times without a timezone are UTC. For another timezone add an offset such as `-05:00` or `+02:00`; "
+    "write `+` as `%2B` in a URL, or it's read as a space."
+)
+
+class ResultsQuery:
+    """The query parameters shared by the results endpoints."""
+
+    def __init__(
+        self,
+        limit: Annotated[int, Query(ge=1, le=1000, description="Most results to return.")] = 100,
+        start_at: Annotated[Timestamp | None, Query(
+            description=f"Return results from this time on (inclusive), oldest first. {TIME_FORMAT}",
+            examples=["2026-11-10"],
+        )] = None,
+        end_at: Annotated[Timestamp | None, Query(
+            description=f"Return results before this time (exclusive), newest first unless start_at is set. "
+                        f"{TIME_FORMAT}",
+            examples=["2026-11-11"],
+        )] = None,
+    ):
+        if start_at is not None and end_at is not None and start_at >= end_at:
+            raise RequestValidationError([{
+                "type": "value_error", "loc": ("query", "end_at"), "input": end_at.isoformat(),
+                "msg": "end_at must be after start_at (end_at is exclusive)",
+            }])
+        self.limit, self.start_at, self.end_at = limit, start_at, end_at
+
+
+# --- Helpers: hosts ---
 
 def get_active_host(db: Session, host_id: int, lock: bool = False) -> Host:
     """Return the host, or 404 if it doesn't exist or was deleted.
@@ -114,6 +149,9 @@ def host_exists(host_id: int | None) -> HTTPException:
     return HTTPException(status_code=409, detail="Host already exists" if host_id is None
                          else f"Host already exists with id {host_id}")
 
+
+# --- Helpers: checks ---
+
 def get_active_check(db: Session, host_id: int, check_name: str) -> HostCheck:
     """Return the host's check, or 404 if it isn't configured or was deleted."""
     check = db.get(HostCheck, (host_id, check_name))
@@ -126,6 +164,9 @@ def get_active_checks(db: Session, host_id: int) -> Sequence[HostCheck]:
     return db.scalars(select(HostCheck)
                       .where(HostCheck.host_id == host_id, HostCheck.deleted_at.is_(None))
                       .order_by(HostCheck.check_name)).all()
+
+
+# --- Helpers: runs ---
 
 def load_checks(db: Session, host_id: int, *, check_name: str | None = None) -> tuple[str, list[tuple[str, dict]]]:
     """Return the host's name and (name, config) for one of its checks, or all if 'check_name' is None.
@@ -169,40 +210,8 @@ async def run_checks(db: Session, host_id: int, *, check_name: str | None = None
         raise HTTPException(status_code=503, detail="Checks ran, but their results couldn't be saved") from None
     return runs
 
-def as_utc(value: datetime) -> datetime:
-    """Treat a time given without a timezone as UTC."""
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
-Timestamp = Annotated[datetime, AfterValidator(as_utc)]
-
-TIME_FORMAT = (
-    "A date (`2026-11-10`) or date and time (`2026-11-10T04:05`, `2026-11-10T04:05:40Z`). "
-    "Times without a timezone are UTC. For another timezone add an offset such as `-05:00` or `+02:00`; "
-    "write `+` as `%2B` in a URL, or it's read as a space."
-)
-
-class ResultsQuery:
-    """The query parameters shared by the results endpoints."""
-
-    def __init__(
-        self,
-        limit: Annotated[int, Query(ge=1, le=1000, description="Most results to return.")] = 100,
-        start_at: Annotated[Timestamp | None, Query(
-            description=f"Return results from this time on (inclusive), oldest first. {TIME_FORMAT}",
-            examples=["2026-11-10"],
-        )] = None,
-        end_at: Annotated[Timestamp | None, Query(
-            description=f"Return results before this time (exclusive), newest first unless start_at is set. "
-                        f"{TIME_FORMAT}",
-            examples=["2026-11-11"],
-        )] = None,
-    ):
-        if start_at is not None and end_at is not None and start_at >= end_at:
-            raise RequestValidationError([{
-                "type": "value_error", "loc": ("query", "end_at"), "input": end_at.isoformat(),
-                "msg": "end_at must be after start_at (end_at is exclusive)",
-            }])
-        self.limit, self.start_at, self.end_at = limit, start_at, end_at
+# --- Helpers: results ---
 
 def query_results(db: Session, host: Host, params: ResultsQuery, check_name: str | None = None) -> list[CheckRun]:
     """Read a host's saved results, oldest first from start_at if it's set, otherwise newest first."""
@@ -225,6 +234,9 @@ def query_results(db: Session, host: Host, params: ResultsQuery, check_name: str
         for row in db.scalars(query.limit(params.limit))
     ]
 
+
+# --- Routes: health (public) ---
+
 @app.get("/health", responses={503: {"description": "The database can't be reached"}})
 def health(db: DB):
     """Report whether the API is up and can reach its database. Public, for load balancers and container health checks."""
@@ -235,6 +247,9 @@ def health(db: DB):
         raise HTTPException(status_code=503, detail="Database unavailable") from None
     return {"status": "ok"}
 
+
+# --- Routes: installed checks ---
+
 @api.get("/checks", response_model=list[CheckInfo])
 def get_checks():
     """List the installed check modules and the config each one accepts."""
@@ -244,6 +259,9 @@ def get_checks():
         schema["additionalProperties"] = False
         checks.append(CheckInfo(name=name, config_schema=schema))
     return checks
+
+
+# --- Routes: hosts ---
 
 @api.get("/hosts", response_model=list[HostResponse])
 def get_hosts(db: DB):
@@ -278,27 +296,10 @@ def delete_host(host_id: int, db: DB):
                .values(deleted_at=func.now()))
     db.commit()
 
+
+# --- Routes: a host's checks ---
+
 # TODO: endpoints to add a check to every host, and to remove a check from every host
-
-@api.get("/hosts/{host_id}/results", response_model=list[CheckRun])
-def get_host_results(host_id: int, params: Annotated[ResultsQuery, Depends()], db: DB):
-    """List a host's saved results for all its checks, including checks since deleted.
-
-    With no times given, returns the newest results, newest first. With start_at, returns results from that time on, oldest first; with end_at, results before that time, newest first. With both, returns results in that range, oldest first. limit caps the count either way.
-
-    Results are saved by the run endpoints when called with save=true.
-    """
-    host = get_active_host(db, host_id)
-    return query_results(db, host, params)
-
-@api.get("/hosts/{host_id}/checks/{check_name}/results", response_model=list[CheckRun])
-def get_host_check_results(host_id: int, check_name: str, params: Annotated[ResultsQuery, Depends()], db: DB):
-    """List a host's saved results for one check. History is kept after the check is deleted.
-
-    Times and ordering work as for all of a host's results. An unknown check name returns an empty list.
-    """
-    host = get_active_host(db, host_id)
-    return query_results(db, host, params, check_name)
 
 @api.get("/hosts/{host_id}/checks", response_model=list[HostCheckResponse])
 def get_host_checks(host_id: int, db: DB):
@@ -311,31 +312,6 @@ def get_host_check(host_id: int, check_name: str, db: DB):
     """Return one of a host's checks. A check whose module was removed is returned with available=false."""
     get_active_host(db, host_id)
     return get_active_check(db, host_id, check_name)
-
-RUN_RESPONSES = {503: {"description": "The checks ran, but their results couldn't be saved (only with save=true)"}}
-
-# off by default, so trying a check doesn't add to its history; a scheduler recording results passes save=true
-Save = Annotated[bool, Query(
-    description="Save the results to the database, so the results endpoints return them. "
-                "Off by default; results are returned either way, and logged if TRANSECT_LOG_RESULTS is on.",
-)]
-
-@api.post("/hosts/{host_id}/run", response_model=list[CheckRun], responses=RUN_RESPONSES)
-async def run_host_checks(host_id: int, db: DB, save: Save = False):
-    """Run every check on a host once, right now, at the same time. With save=true, the results are saved.
-
-    Failed checks still return 200, with 'error' set, and are saved too. Checks whose module was removed are included as errors. With save=true, returns 503 if the results couldn't be saved.
-    """
-    return await run_checks(db, host_id, save=save)
-
-@api.post("/hosts/{host_id}/checks/{check_name}/run", response_model=CheckRun, responses=RUN_RESPONSES)
-async def run_host_check(host_id: int, check_name: str, db: DB, save: Save = False):
-    """Run one of a host's checks once, right now. With save=true, the result is saved.
-
-    A failed check still returns 200, with 'error' set, and is saved too, as is a check whose module was removed. With save=true, returns 503 if the result couldn't be saved.
-    """
-    [run] = await run_checks(db, host_id, check_name=check_name, save=save)
-    return run
 
 @api.put("/hosts/{host_id}/checks/{check_name}", response_model=HostCheckResponse)
 def put_host_check(host_id: int, check_name: str, body: Annotated[CheckPut, Body(openapi_examples=check_examples())],
@@ -375,45 +351,49 @@ def delete_host_check(host_id: int, check_name: str, db: DB):
     check.deleted_at = func.now()
     db.commit()
 
+
+# --- Routes: runs ---
+
+@api.post("/hosts/{host_id}/run", response_model=list[CheckRun], responses=RUN_RESPONSES)
+async def run_host_checks(host_id: int, db: DB, save: Save = False):
+    """Run every check on a host once, right now, at the same time. With save=true, the results are saved.
+
+    Failed checks still return 200, with 'error' set, and are saved too. Checks whose module was removed are included as errors. With save=true, returns 503 if the results couldn't be saved.
+    """
+    return await run_checks(db, host_id, save=save)
+
+@api.post("/hosts/{host_id}/checks/{check_name}/run", response_model=CheckRun, responses=RUN_RESPONSES)
+async def run_host_check(host_id: int, check_name: str, db: DB, save: Save = False):
+    """Run one of a host's checks once, right now. With save=true, the result is saved.
+
+    A failed check still returns 200, with 'error' set, and is saved too, as is a check whose module was removed. With save=true, returns 503 if the result couldn't be saved.
+    """
+    [run] = await run_checks(db, host_id, check_name=check_name, save=save)
+    return run
+
+
+# --- Routes: results ---
+
+@api.get("/hosts/{host_id}/results", response_model=list[CheckRun])
+def get_host_results(host_id: int, params: Annotated[ResultsQuery, Depends()], db: DB):
+    """List a host's saved results for all its checks, including checks since deleted.
+
+    With no times given, returns the newest results, newest first. With start_at, returns results from that time on, oldest first; with end_at, results before that time, newest first. With both, returns results in that range, oldest first. limit caps the count either way.
+
+    Results are saved by the run endpoints when called with save=true.
+    """
+    host = get_active_host(db, host_id)
+    return query_results(db, host, params)
+
+@api.get("/hosts/{host_id}/checks/{check_name}/results", response_model=list[CheckRun])
+def get_host_check_results(host_id: int, check_name: str, params: Annotated[ResultsQuery, Depends()], db: DB):
+    """List a host's saved results for one check. History is kept after the check is deleted.
+
+    Times and ordering work as for all of a host's results. An unknown check name returns an empty list.
+    """
+    host = get_active_host(db, host_id)
+    return query_results(db, host, params, check_name)
+
+
 app.include_router(api)
-
-def curl_command(method: str, url: str, body: dict | None = None, auth: bool = False) -> str:
-    """Return the curl command for one request, sending $TRANSECT_API_KEY if 'auth'."""
-    command = f"curl -X {method.upper()} {url}"
-    if auth:
-        command += ' -H "Authorization: Bearer $TRANSECT_API_KEY"'
-    if body is not None:
-        command += f""" -H "Content-Type: application/json" -d '{json.dumps(body)}'"""
-    return command
-
-def curl_commands(method: str, url: str, operation: dict, models: dict) -> list[str]:
-    """Return example curl commands for an endpoint: one per named body example, otherwise just one."""
-    auth = "security" in operation  # FastAPI lists the bearer scheme on routes that require a key
-    content = operation.get("requestBody", {}).get("content", {}).get("application/json")
-    if content is None:
-        return [curl_command(method, url, auth=auth)]
-    if "examples" in content:  # named after the check they configure, see check_examples
-        return [curl_command(method, url.replace("{check_name}", name), example["value"], auth)
-                for name, example in content["examples"].items()]
-    model = models.get(content["schema"].get("$ref", "").rsplit("/", 1)[-1], {})
-    return [curl_command(method, url, first_example(model), auth)]
-
-def add_curl_examples(app: FastAPI, base_url: str = "http://127.0.0.1:8000") -> None:
-    """Append example curl commands to every endpoint's description in the API docs."""
-    generate = app.openapi
-
-    def openapi() -> dict:
-        """Generate the schema once, adding the commands, and reuse it after that."""
-        if app.openapi_schema:
-            return app.openapi_schema
-        schema = generate()
-        models = schema.get("components", {}).get("schemas", {})
-        for path, operations in schema["paths"].items():
-            for method, operation in operations.items():
-                commands = "\n".join(curl_commands(method, f"{base_url}{path}", operation, models))
-                operation["description"] = f"{operation.get('description', '')}\n\n```bash\n{commands}\n```"
-        return schema
-
-    app.openapi = openapi
-
 add_curl_examples(app)

@@ -13,8 +13,6 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from transect.api import (
     active_host_id,
     app,
-    check_examples,
-    curl_commands,
     delete_host,
     get_active_host,
     get_db,
@@ -24,6 +22,7 @@ from transect.auth import create_api_key, record_use
 from transect.checks import REGISTRY
 from transect.checks.base import Check, CheckResult
 from transect.db import ApiKey, Host, HostCheck, SavedResult
+from transect.docs import check_examples, curl_commands
 from transect.logs import RESULTS_LOGGER
 from transect.results import save_runs
 from transect.runner import CheckRun, run_configured_check
