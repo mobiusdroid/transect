@@ -18,7 +18,7 @@ from fastapi import (
 )
 from fastapi.exceptions import RequestValidationError
 from pydantic import AfterValidator, ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
@@ -34,6 +34,7 @@ from transect.db import (
     HostResponse,
     SavedResult,
     get_db,
+    get_engine,
 )
 from transect.logs import RESULTS_LOGGER, setup_logging_from_settings
 from transect.results import describe, save_runs
@@ -46,10 +47,13 @@ result_log = logging.getLogger(RESULTS_LOGGER)  # its own logger, so results can
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Check settings and configure logging at startup."""
+    """Check settings, configure logging and create the database engine at startup."""
     # runs in each worker, whichever server started it. Refuses to start with missing or invalid settings,
     # rather than failing each request.
     setup_logging_from_settings(get_settings())
+    # create the engine (it doesn't connect yet) before requests arrive: get_db runs in a thread pool, and
+    # threads racing the first call to get_engine's @cache could each build an engine with its own pool
+    get_engine()
     yield
 
 app = FastAPI(lifespan=lifespan)
@@ -66,9 +70,18 @@ def check_examples() -> dict:
         for name, cls in sorted(REGISTRY.items())
     }
 
-def get_active_host(db: Session, host_id: int) -> Host:
-    """Return the host, or 404 if it doesn't exist or was deleted."""
-    db_item = db.query(Host).filter(Host.id == host_id, Host.deleted_at.is_(None)).first()
+def get_active_host(db: Session, host_id: int, lock: bool = False) -> Host:
+    """Return the host, or 404 if it doesn't exist or was deleted.
+
+    With 'lock', the host's row stays locked until the transaction ends (FOR NO KEY UPDATE), so requests
+    that change a host or its checks run one at a time per host, and the host can't be deleted while one
+    is in progress. A request that was waiting for a delete gets a 404. Saving results only takes
+    FOR KEY SHARE on the host (for the foreign key), so it isn't blocked.
+    """
+    query = select(Host).where(Host.id == host_id, Host.deleted_at.is_(None))
+    if lock:
+        query = query.with_for_update(key_share=True)
+    db_item = db.scalar(query)
     if db_item is None:
         raise HTTPException(status_code=404, detail="Host not found")
     return db_item
@@ -200,9 +213,13 @@ def create_host(host: HostCreate, db: Session = Depends(get_db)):
 
 @api.delete("/hosts/{host_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_host(host_id: int, db: Session = Depends(get_db)):
-    """Soft-delete a host by its ID. The row is kept so its ID is never reused."""
-    db_item = get_active_host(db, host_id)
+    """Soft-delete a host and its checks by the host's ID. The rows are kept so IDs are never reused."""
+    db_item = get_active_host(db, host_id, lock=True)  # waits for any PUT on its checks to finish
     db_item.deleted_at = func.now()
+    # in the same transaction, so nothing that reads host_checks sees active checks on a deleted host
+    db.execute(update(HostCheck)
+               .where(HostCheck.host_id == host_id, HostCheck.deleted_at.is_(None))
+               .values(deleted_at=func.now()))
     db.commit()
 
 # need an endpoint to bulk remove a check from all hosts and one to add a check to all hosts
@@ -277,7 +294,9 @@ async def run_host_check(host_id: int, check_name: str, save: Save = False, db: 
 def put_host_check(host_id: int, check_name: str, body: Annotated[CheckPut, Body(openapi_examples=check_examples())],
                    response: Response, db: Session = Depends(get_db)):
     """Add a check to a host, or replace its settings. Returns 201 if created, 200 if replaced."""
-    get_active_host(db, host_id)
+    # locked, so two PUTs to this host can't both see no row and both insert one, and a host deleted
+    # meanwhile can't be left with an active check
+    get_active_host(db, host_id, lock=True)
     cls = REGISTRY.get(check_name)
     if cls is None:
         raise HTTPException(status_code=404, detail=f"Unknown check: {check_name}")
