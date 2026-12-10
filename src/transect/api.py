@@ -1,5 +1,7 @@
 """The HTTP API: manage hosts and their checks, run checks and save their results, and read saved results."""
 import asyncio
+import base64
+import json
 import logging
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
@@ -20,7 +22,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import AfterValidator, ValidationError
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
@@ -115,6 +117,28 @@ TIME_FORMAT = (
     "write `+` as `%2B` in a URL, or it's read as a space."
 )
 
+# a page of results ends at a (started_at, check_name) position, which is unique within a host. Paging by
+# started_at alone would repeat or skip results from checks that started at the same moment.
+def encode_cursor(run: CheckRun) -> str:
+    """Return the cursor for the page after the one ending with 'run'."""
+    return base64.urlsafe_b64encode(json.dumps([run.started_at.isoformat(), run.check_name]).encode()).decode()
+
+def decode_cursor(cursor: str) -> tuple[datetime, str]:
+    """Return the (started_at, check_name) a cursor points at. Raises ValueError if it isn't a valid cursor."""
+    try:
+        started_at, check_name = json.loads(base64.urlsafe_b64decode(cursor))
+        started_at = datetime.fromisoformat(started_at)
+    except (ValueError, TypeError):
+        raise ValueError("not a cursor from this API") from None
+    if started_at.tzinfo is None or not isinstance(check_name, str):
+        raise ValueError("not a cursor from this API")
+    return started_at, check_name
+
+RESULTS_RESPONSES = {200: {"headers": {"Link": {
+    "description": 'The next page, as `<url>; rel="next"`. Only sent when the page is full (limit results).',
+    "schema": {"type": "string"},
+}}}}
+
 class ResultsQuery:
     """The query parameters shared by the results endpoints."""
 
@@ -130,13 +154,23 @@ class ResultsQuery:
                         f"{TIME_FORMAT}",
             examples=["2026-11-11"],
         )] = None,
+        cursor: Annotated[str | None, Query(
+            description='Continue from the previous page. Use the URL in its `Link` header (`rel="next"`), '
+                        "which keeps the other parameters.",
+        )] = None,
     ):
         if start_at is not None and end_at is not None and start_at >= end_at:
             raise RequestValidationError([{
                 "type": "value_error", "loc": ("query", "end_at"), "input": end_at.isoformat(),
                 "msg": "end_at must be after start_at (end_at is exclusive)",
             }])
-        self.limit, self.start_at, self.end_at = limit, start_at, end_at
+        try:
+            after = None if cursor is None else decode_cursor(cursor)
+        except ValueError as e:
+            raise RequestValidationError([{
+                "type": "value_error", "loc": ("query", "cursor"), "input": cursor, "msg": str(e),
+            }]) from None
+        self.limit, self.start_at, self.end_at, self.after = limit, start_at, end_at, after
 
 
 # --- Helpers: hosts ---
@@ -243,8 +277,14 @@ def query_results(db: Session, host: Host, params: ResultsQuery, *,
         query = query.where(SavedResult.started_at >= params.start_at)
     if params.end_at is not None:
         query = query.where(SavedResult.started_at < params.end_at)
+    forward = params.start_at is not None
+    if params.after is not None:  # results past the previous page's last one, in this order
+        started_at, check_name = params.after
+        tie = SavedResult.check_name > check_name if forward else SavedResult.check_name < check_name
+        past = SavedResult.started_at > started_at if forward else SavedResult.started_at < started_at
+        query = query.where(or_(past, and_(SavedResult.started_at == started_at, tie)))
     # check_name breaks ties between checks that started at the same moment, so the order is stable
-    if params.start_at is not None:
+    if forward:
         query = query.order_by(SavedResult.started_at.asc(), SavedResult.check_name.asc())
     else:
         query = query.order_by(SavedResult.started_at.desc(), SavedResult.check_name.desc())
@@ -254,6 +294,12 @@ def query_results(db: Session, host: Host, params: ResultsQuery, *,
                  duration_ms=row.duration_ms, results=row.results, error=row.error)
         for row in db.scalars(query.limit(params.limit))
     ]
+
+def link_next_page(request: Request, response: Response, page: list[CheckRun], limit: int) -> None:
+    """Send the next page's URL in a Link header if this page is full, so there may be more."""
+    if len(page) == limit:
+        url = request.url.include_query_params(cursor=encode_cursor(page[-1]))
+        response.headers["Link"] = f'<{url.path}?{url.query}>; rel="next"'  # relative, so it's right behind a proxy
 
 
 # --- Routes: health (public) ---
@@ -389,25 +435,31 @@ async def run_host_check(host_id: int, check_name: str, db: DB, save: Save = Fal
 
 # --- Routes: results ---
 
-@api.get("/hosts/{host_id}/results", response_model=list[CheckRun])
-def get_host_results(host_id: int, params: Annotated[ResultsQuery, Depends()], db: DB):
+@api.get("/hosts/{host_id}/results", response_model=list[CheckRun], responses=RESULTS_RESPONSES)
+def get_host_results(host_id: int, params: Annotated[ResultsQuery, Depends()], db: DB,
+                     request: Request, response: Response):
     """List a host's saved results for all its checks, including checks since deleted.
 
-    With no times given, returns the newest results, newest first. With start_at, returns results from that time on, oldest first; with end_at, results before that time, newest first. With both, returns results in that range, oldest first. limit caps the count either way.
+    With no times given, returns the newest results, newest first. With start_at, returns results from that time on, oldest first; with end_at, results before that time, newest first. With both, returns results in that range, oldest first. limit caps the count either way; for more, follow the `Link` header to the next page.
 
     Results are saved by the run endpoints when called with save=true.
     """
     host = get_active_host(db, host_id)
-    return query_results(db, host, params)
+    page = query_results(db, host, params)
+    link_next_page(request, response, page, params.limit)
+    return page
 
-@api.get("/hosts/{host_id}/checks/{check_name}/results", response_model=list[CheckRun])
-def get_host_check_results(host_id: int, check_name: str, params: Annotated[ResultsQuery, Depends()], db: DB):
+@api.get("/hosts/{host_id}/checks/{check_name}/results", response_model=list[CheckRun], responses=RESULTS_RESPONSES)
+def get_host_check_results(host_id: int, check_name: str, params: Annotated[ResultsQuery, Depends()], db: DB,
+                           request: Request, response: Response):
     """List a host's saved results for one check. History is kept after the check is deleted.
 
     Times and ordering work as for all of a host's results. An unknown check name returns an empty list.
     """
     host = get_active_host(db, host_id)
-    return query_results(db, host, params, check_name=check_name)
+    page = query_results(db, host, params, check_name=check_name)
+    link_next_page(request, response, page, params.limit)
+    return page
 
 
 app.include_router(api)

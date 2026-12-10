@@ -565,11 +565,50 @@ def test_time_formats_mean_the_same_instant(client, results_host, start_at):
     ("limit=1001", ["query", "limit"]),
     ("start_at=2026-11-11&end_at=2026-11-10", ["query", "end_at"]),
     ("start_at=2026-11-10&end_at=2026-11-10", ["query", "end_at"]),  # an empty range
+    ("cursor=nope", ["query", "cursor"]),
+    ("cursor=WyIyMDI2LTExLTEwVDA0OjAwOjAwIiwgImEiXQ==", ["query", "cursor"]),  # ["2026-11-10T04:00:00", "a"]: no timezone
+    ("cursor=WzEsICJhIl0=", ["query", "cursor"]),  # [1, "a"]
 ])
 def test_results_reject_invalid_query(client, results_host, query, loc):
     r = client.get(f"/api/hosts/{results_host}/results?{query}")
     assert r.status_code == 422
     assert r.json()["detail"][0]["loc"] == loc
+
+def all_pages(client, url):
+    """Follow the Link headers from url, returning each page's (check_name, minute) results."""
+    pages = []
+    while url:
+        r = client.get(url)
+        assert r.status_code == 200
+        pages.append([(run["check_name"], run["results"]["n"]) for run in r.json()])
+        url = r.links.get("next", {}).get("url")
+        assert len(pages) <= 10, "the cursor didn't move on"
+    return pages
+
+HOST_RESULTS = [("a", 4), ("a", 3), ("b", 2), ("a", 2), ("a", 1), ("b", 0), ("a", 0)]  # newest first
+
+@pytest.mark.parametrize("limit", [1, 2, 3, 7])
+@pytest.mark.parametrize("start_at, expected", [
+    (None, HOST_RESULTS),
+    ("2026-11-10", HOST_RESULTS[::-1]),
+], ids=["back", "forward"])
+def test_paging_returns_every_result_once(client, results_host, limit, start_at, expected):
+    # a and b both ran at minutes 0 and 2, so with small limits pages end between two results at the same time
+    query = f"limit={limit}" + (f"&start_at={start_at}" if start_at else "")
+    pages = all_pages(client, f"/api/hosts/{results_host}/results?{query}")
+    assert [run for page in pages for run in page] == expected
+    assert all(len(page) == limit for page in pages[:-1])
+
+def test_next_page_keeps_the_query(client, results_host):
+    r = client.get(f"/api/hosts/{results_host}/checks/a/results?start_at=2026-11-10T04:01:00Z"
+                   "&end_at=2026-11-10T04:04:00Z&limit=2")
+    assert minutes(r) == [1, 2]
+    url = r.links["next"]["url"]
+    assert url.startswith(f"/api/hosts/{results_host}/checks/a/results?")
+    assert minutes(client.get(url)) == [3]  # end_at still applies
+
+def test_no_next_page_when_the_page_is_not_full(client, results_host):
+    assert "Link" not in client.get(f"/api/hosts/{results_host}/results?limit=8").headers
 
 def test_results_at_the_same_time_are_ordered_by_check_name(client, results_host):
     page = client.get(f"/api/hosts/{results_host}/results?start_at=2026-11-10T04:02:00Z&limit=1").json()

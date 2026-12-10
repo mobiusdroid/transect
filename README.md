@@ -171,7 +171,14 @@ curl -G -H "Authorization: Bearer $TRANSECT_API_KEY" http://127.0.0.1:8000/api/h
   --data-urlencode "start_at=2026-11-10T06:05:40+02:00"
 ```
 
-To page through more results than `limit`, pass the last result's `started_at` as the next request's `end_at` (when going back in time) or `start_at` (when going forward). Since `start_at` is inclusive, going forward returns that last result again as the first one of the next page; skip it. On `/api/hosts/{host_id}/results`, going back in time can skip a result from another check that started in the same microsecond as the page's last result. That's rare; paging one check at a time avoids it.
+When a page is full (`limit` results), the response has a `Link` header with the URL of the next page, which keeps your other parameters and adds a `cursor`. Follow it until a response has no `Link` header. Each result appears once, even when several checks started at the same moment. With curl, `-i` shows the header:
+
+```bash
+curl -i -H "Authorization: Bearer $TRANSECT_API_KEY" "http://127.0.0.1:8000/api/hosts/1/results?limit=2"
+# link: </api/hosts/1/results?limit=2&cursor=WyIyMDI2LTEx...>; rel="next"
+```
+
+Python's `httpx` and `requests` parse it into `response.links["next"]["url"]`.
 
 ### Database size
 
