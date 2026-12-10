@@ -691,7 +691,10 @@ def test_other_database_errors_are_not_reported_as_unavailable(anon_client):
 def test_docs_list_the_503_on_every_route(client):
     for path, operations in client.get("/openapi.json").json()["paths"].items():
         for method, operation in operations.items():
-            assert "503" in operation["responses"], f"{method.upper()} {path}"
+            description = operation["responses"]["503"]["description"]
+            assert "The database can't be reached" in description, f"{method.upper()} {path}"
+            if path.endswith("/run"):  # can also fail to save after the checks ran
+                assert "couldn't be saved" in description, path
 
 def test_valid_key_is_accepted(anon_client, token):
     r = anon_client.get("/api/hosts", headers={"Authorization": f"Bearer {token}"})

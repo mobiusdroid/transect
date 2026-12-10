@@ -70,7 +70,11 @@ app = FastAPI(lifespan=lifespan)
 # bugs, and stay 500s.
 DATABASE_UNAVAILABLE = (OperationalError, InterfaceError, PoolTimeoutError)
 
+# the 503 in the API docs: on every /api route (through the router) and /health. The run routes replace it
+# with their own, which adds a failed save, so it has to repeat the first case.
 DATABASE_UNAVAILABLE_RESPONSES = {503: {"description": "The database can't be reached"}}
+RUN_RESPONSES = {503: {"description": "The database can't be reached, or (only with save=true) the checks ran "
+                                      "but their results couldn't be saved"}}
 
 async def database_unavailable(request: Request, exc: Exception) -> JSONResponse:
     """Answer any request that couldn't reach the database with a 503, so clients know to retry.
@@ -98,8 +102,6 @@ Save = Annotated[bool, Query(
     description="Save the results to the database, so the results endpoints return them. "
                 "Off by default; results are returned either way, and logged if TRANSECT_LOG_RESULTS is on.",
 )]
-
-RUN_RESPONSES = {503: {"description": "The checks ran, but their results couldn't be saved (only with save=true)"}}
 
 def as_utc(value: datetime) -> datetime:
     """Treat a time given without a timezone as UTC."""
