@@ -1,7 +1,7 @@
 """The HTTP API: manage hosts and their checks, run checks and save their results, and read saved results."""
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated
@@ -52,7 +52,7 @@ result_log = logging.getLogger(RESULTS_LOGGER)  # its own logger, so results can
 # --- App ---
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Check settings, configure logging and create the database engine at startup."""
     # runs in each worker, whichever server started it. Refuses to start with missing or invalid settings,
     # rather than failing each request.
@@ -270,12 +270,10 @@ def health(db: DB):
 @api.get("/checks", response_model=list[CheckInfo])
 def get_checks():
     """List the installed check modules and the config each one accepts."""
-    checks = []
-    for name, cls in sorted(REGISTRY.items()):
-        schema = cls.Config.model_json_schema()
-        schema["additionalProperties"] = False
-        checks.append(CheckInfo(name=name, config_schema=schema))
-    return checks
+    return [
+        CheckInfo(name=name, config_schema={**cls.Config.model_json_schema(), "additionalProperties": False})
+        for name, cls in sorted(REGISTRY.items())
+    ]
 
 
 # --- Routes: hosts ---
