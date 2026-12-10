@@ -93,6 +93,12 @@ Only a hash of each key is stored. Keys are accepted only in the `Authorization`
 
 Swagger docs, with curl examples for every endpoint, are at `/docs`, such as http://127.0.0.1:8000/docs. Click **Authorize** to enter an API key before trying requests.
 
+The curl examples read the server's address and your key from the environment, and take path parameters such as `{host_id}` from shell variables of the same name in capitals:
+
+```bash
+export TRANSECT_URL=http://127.0.0.1:8000 TRANSECT_API_KEY=tsk_1_... HOST_ID=1
+```
+
 ## Results
 
 ### Running checks

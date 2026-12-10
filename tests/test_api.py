@@ -1,4 +1,6 @@
+import json
 import logging
+import shlex
 import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import UTC, datetime, timedelta
@@ -621,13 +623,25 @@ def test_check_without_an_example_gets_an_empty_one_in_the_docs(monkeypatch, con
 def test_curl_command_for_a_model_without_an_example_sends_an_empty_body(schema):
     operation = {"requestBody": {"content": {"application/json": {
         "schema": {"$ref": "#/components/schemas/Body"}}}}}
-    assert curl_commands("post", "http://x/api/things", operation, {"Body": schema}) == [
-        """curl -X POST http://x/api/things -H "Content-Type: application/json" -d '{}'"""]
+    assert curl_commands("post", "/api/things", operation, {"Body": schema}) == [
+        """curl -X POST "$TRANSECT_URL/api/things" -H "Content-Type: application/json" -d '{}'"""]
+
+def test_curl_command_sends_path_parameters_as_shell_variables():
+    # left as {host_id}, curl reads it as a glob and requests /api/hosts/host_id
+    assert curl_commands("get", "/api/hosts/{host_id}/results", {}, {}) == [
+        'curl -X GET "$TRANSECT_URL/api/hosts/$HOST_ID/results"']
+
+def test_curl_command_quotes_a_body_containing_an_apostrophe():
+    operation = {"requestBody": {"content": {"application/json": {
+        "schema": {"$ref": "#/components/schemas/Body"}}}}}
+    [command] = curl_commands("post", "/api/things", operation, {"Body": {"examples": [{"name": "it's"}]}})
+    body = shlex.split(command)[-1]
+    assert json.loads(body) == {"name": "it's"}
 
 def test_docs_show_a_curl_command_for_every_endpoint(client):
     for path, operations in client.get("/openapi.json").json()["paths"].items():
         for method, operation in operations.items():
-            assert f"curl -X {method.upper()} http://127.0.0.1:8000" in operation["description"], path
+            assert f'curl -X {method.upper()} "$TRANSECT_URL/' in operation["description"], path
 
 def test_docs_show_the_example_body_for_creating_a_host(client):
     operation = client.get("/openapi.json").json()["paths"]["/api/hosts"]["post"]
@@ -639,7 +653,7 @@ def test_docs_show_a_put_example_for_every_installed_check(client):
     examples = operation["requestBody"]["content"]["application/json"]["examples"]
     assert set(examples) == set(REGISTRY)
     for name, example in examples.items():
-        assert f"/api/hosts/{{host_id}}/checks/{name} " in operation["description"]
+        assert f'/api/hosts/$HOST_ID/checks/{name}" ' in operation["description"]
         assert set(example["value"]) == {"config"}
 
 def test_put_examples_are_accepted_by_the_api(client, host_id):
