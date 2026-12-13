@@ -14,21 +14,28 @@ class ConfigError(Exception):
 
 
 class Settings(BaseSettings):
-    """Transect's configuration, from TRANSECT_* environment variables or .env."""
+    """Transect's configuration, from TRANSECT_* environment variables or .env.
+
+    Attributes:
+        database_url: The Postgres URL for the database that holds config and results.
+        results_retention_days: `transect results prune` deletes saved results older than this.
+        log_level: The lowest level of transect.* logs to write.
+        log_format: json for log shippers, text for a console.
+        log_file: Write logs here instead of stderr.
+        log_results: Log every check run to the transect.check_results logger
+            (transect.logs.RESULTS_LOGGER), before it's saved.
+    """
 
     # an empty variable counts as unset, so TRANSECT_LOG_FILE= means stderr rather than a file named ""
     model_config = SettingsConfigDict(env_prefix="TRANSECT_", env_file=".env", extra="ignore", env_ignore_empty=True)
 
     # SecretStr keeps the password out of reprs, so it can't leak through a printed settings object or traceback
     database_url: SecretStr
-    # `transect results prune` deletes saved results older than this
     results_retention_days: int = Field(default=30, gt=0)
 
     log_level: Literal["debug", "info", "warning", "error"] = "info"
     log_format: Literal["json", "text"] = "json"
-    # write logs here instead of stderr
     log_file: str | None = None
-    # log every check run to the transect.check_results logger (transect.logs.RESULTS_LOGGER), before it's saved
     log_results: bool = False
 
     @field_validator("log_level", "log_format", mode="before")

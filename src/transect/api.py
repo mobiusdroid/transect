@@ -51,8 +51,6 @@ log = logging.getLogger(__name__)
 result_log = logging.getLogger(RESULTS_LOGGER)  # its own logger, so results can be switched on and routed apart
 
 
-# --- App ---
-
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Check settings, configure logging and create the database engine at startup."""
@@ -90,13 +88,10 @@ async def database_unavailable(request: Request, exc: Exception) -> JSONResponse
 for exc_class in DATABASE_UNAVAILABLE:
     app.add_exception_handler(exc_class, database_unavailable)
 
-# every /api route needs an API key; routes outside it (just /health for now) are public
 api = APIRouter(prefix="/api", dependencies=[Depends(require_api_key)], responses=DATABASE_UNAVAILABLE_RESPONSES)
 
 
-# --- Shared parameters and constants ---
-
-# the request's database session; FastAPI gives every parameter of a request the same one
+# FastAPI gives every parameter of a request the same session
 DB = Annotated[Session, Depends(get_db)]
 
 # off by default, so trying a check doesn't add to its history; a scheduler recording results passes save=true
@@ -173,8 +168,6 @@ class ResultsQuery:
         self.limit, self.start_at, self.end_at, self.after = limit, start_at, end_at, after
 
 
-# --- Helpers: hosts ---
-
 def get_active_host(db: Session, host_id: int, *, lock: bool = False) -> Host:
     """Return the host, or 404 if it doesn't exist or was deleted.
 
@@ -204,8 +197,6 @@ def host_conflict(host_id: int | None) -> HTTPException:
                          else f"Host already exists with id {host_id}")
 
 
-# --- Helpers: checks ---
-
 def get_active_check(db: Session, host_id: int, check_name: str) -> HostCheck:
     """Return the host's check, or 404 if it isn't configured or was deleted."""
     check = db.get(HostCheck, (host_id, check_name))
@@ -219,8 +210,6 @@ def get_active_checks(db: Session, host_id: int) -> Sequence[HostCheck]:
                       .where(HostCheck.host_id == host_id, HostCheck.deleted_at.is_(None))
                       .order_by(HostCheck.check_name)).all()
 
-
-# --- Helpers: runs ---
 
 def load_checks(db: Session, host_id: int, *, check_name: str | None = None) -> tuple[str, list[tuple[str, dict]]]:
     """Return the host's name and (name, config) for one of its checks, or all if 'check_name' is None.
@@ -265,8 +254,6 @@ async def run_checks(db: Session, host_id: int, *, check_name: str | None = None
     return runs
 
 
-# --- Helpers: results ---
-
 def query_results(db: Session, host: Host, params: ResultsQuery, *,
                   check_name: str | None = None) -> list[CheckRun]:
     """Read a host's saved results, oldest first from start_at if it's set, otherwise newest first."""
@@ -278,7 +265,7 @@ def query_results(db: Session, host: Host, params: ResultsQuery, *,
     if params.end_at is not None:
         query = query.where(SavedResult.started_at < params.end_at)
     forward = params.start_at is not None
-    if params.after is not None:  # results past the previous page's last one, in this order
+    if params.after is not None:
         started_at, check_name = params.after
         tie = SavedResult.check_name > check_name if forward else SavedResult.check_name < check_name
         past = SavedResult.started_at > started_at if forward else SavedResult.started_at < started_at
@@ -302,16 +289,12 @@ def link_next_page(request: Request, response: Response, page: list[CheckRun], l
         response.headers["Link"] = f'<{url.path}?{url.query}>; rel="next"'  # relative, so it's right behind a proxy
 
 
-# --- Routes: health (public) ---
-
 @app.get("/health", responses=DATABASE_UNAVAILABLE_RESPONSES)
 def health(db: DB):
     """Report whether the API is up and can reach its database. Public, for load balancers and container health checks."""
     db.execute(select(1))  # if the database can't be reached, database_unavailable makes this a 503
     return {"status": "ok"}
 
-
-# --- Routes: installed checks ---
 
 @api.get("/checks", response_model=list[CheckInfo])
 def get_checks():
@@ -321,8 +304,6 @@ def get_checks():
         for name, cls in sorted(REGISTRY.items())
     ]
 
-
-# --- Routes: hosts ---
 
 @api.get("/hosts", response_model=list[HostResponse])
 def get_hosts(db: DB):
@@ -357,8 +338,6 @@ def delete_host(host_id: int, db: DB):
                .values(deleted_at=func.now()))
     db.commit()
 
-
-# --- Routes: a host's checks ---
 
 # TODO: endpoints to add a check to every host, and to remove a check from every host
 
@@ -413,8 +392,6 @@ def delete_host_check(host_id: int, check_name: str, db: DB):
     db.commit()
 
 
-# --- Routes: runs ---
-
 @api.post("/hosts/{host_id}/run", response_model=list[CheckRun], responses=RUN_RESPONSES)
 async def run_host_checks(host_id: int, db: DB, save: Save = False):
     """Run every check on a host once, right now, at the same time. With save=true, the results are saved.
@@ -432,8 +409,6 @@ async def run_host_check(host_id: int, check_name: str, db: DB, save: Save = Fal
     [run] = await run_checks(db, host_id, check_name=check_name, save=save)
     return run
 
-
-# --- Routes: results ---
 
 @api.get("/hosts/{host_id}/results", response_model=list[CheckRun], responses=RESULTS_RESPONSES)
 def get_host_results(host_id: int, params: Annotated[ResultsQuery, Depends()], db: DB,

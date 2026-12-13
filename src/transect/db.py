@@ -69,7 +69,7 @@ class Host(Base):
     )
     id: Mapped[int] = mapped_column(Identity(), primary_key=True)
     host: Mapped[str] = mapped_column(String(253))
-    deleted_at: Mapped[datetime | None] = mapped_column(default=None) # soft delete
+    deleted_at: Mapped[datetime | None] = mapped_column(default=None)
 
 
 class HostCheck(Base):
@@ -80,7 +80,7 @@ class HostCheck(Base):
     config: Mapped[dict] = mapped_column(default=dict)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
-    deleted_at: Mapped[datetime | None] = mapped_column(default=None) # soft delete
+    deleted_at: Mapped[datetime | None] = mapped_column(default=None)
 
 
 class ApiKey(Base):
@@ -91,7 +91,7 @@ class ApiKey(Base):
     secret_hash: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     last_used_at: Mapped[datetime | None] = mapped_column(default=None)
-    revoked_at: Mapped[datetime | None] = mapped_column(default=None) # soft delete
+    revoked_at: Mapped[datetime | None] = mapped_column(default=None)
 
 
 class SavedResult(Base):

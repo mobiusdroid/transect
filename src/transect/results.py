@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from transect.db import SavedResult, new_session
 from transect.runner import CheckRun
 
-PRUNE_BATCH_SIZE = 5_000  # rows per delete transaction
+PRUNE_BATCH_SIZE = 5_000
 
 log = logging.getLogger(__name__)
 

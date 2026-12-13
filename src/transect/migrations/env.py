@@ -6,12 +6,8 @@ from sqlalchemy import create_engine, pool
 from transect.db import Base
 from transect.settings import get_settings
 
-# this is the Alembic Config object, which provides
-# access to the values within the .ini file in use.
 config = context.config
 
-# Interpret the config file for Python logging.
-# This line sets up loggers basically.
 if config.config_file_name is not None:
     # keep loggers configured before migrations ran (transect.*, in tests) working
     fileConfig(config.config_file_name, disable_existing_loggers=False)
