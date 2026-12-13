@@ -41,13 +41,27 @@ class Settings(BaseSettings):
     @field_validator("log_level", "log_format", mode="before")
     @classmethod
     def _lowercase(cls, value: object) -> object:
-        """Accept INFO as well as info."""
+        """Accept INFO as well as info.
+
+        Args:
+            value: The variable's value, before validation.
+
+        Returns:
+            'value' in lowercase if it's a string, otherwise unchanged.
+        """
         return value.lower() if isinstance(value, str) else value
 
 
 @cache
 def get_settings() -> Settings:
-    """Load the settings once. Raises ConfigError naming each missing or invalid variable."""
+    """Load the settings once.
+
+    Returns:
+        The settings, the same object on every call.
+
+    Raises:
+        ConfigError: Naming each missing or invalid variable.
+    """
     try:
         return Settings()
     except ValidationError as e:

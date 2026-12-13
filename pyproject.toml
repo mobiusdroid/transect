@@ -45,3 +45,4 @@ convention = "google"
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*.py" = ["D"]
 "src/transect/migrations/**" = ["D"]  # Alembic boilerplate
+"src/transect/api.py" = ["D301"]  # a route docstring's \f must be a real form feed: FastAPI leaves what follows it out of the API docs

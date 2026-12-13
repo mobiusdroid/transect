@@ -8,20 +8,32 @@ from transect.settings import ConfigError, get_settings
 
 
 def cmd_api(args: argparse.Namespace) -> None:
-    """Serve the HTTP API with uvicorn."""
+    """Serve the HTTP API with uvicorn.
+
+    Args:
+        args: The parsed command line; uses host, port and reload.
+    """
     import uvicorn
     settings = get_settings()  # fail now with a clear message, not on the first request
     uvicorn.run("transect.api:app", host=args.host, port=args.port, reload=args.reload,
                 log_config=uvicorn_log_config(settings.log_format))
 
 def cmd_results_prune(args: argparse.Namespace) -> None:
-    """Delete saved results older than the retention period."""
+    """Delete saved results older than the retention period.
+
+    Args:
+        args: The parsed command line; uses days, or TRANSECT_RESULTS_RETENTION_DAYS if it's None.
+    """
     from transect.results import prune
     days = args.days or get_settings().results_retention_days
     print(f"deleted {prune(days)} results older than {days} days")
 
 def cmd_migrate(args: argparse.Namespace) -> None:
-    """Upgrade the config database to the given Alembic revision."""
+    """Upgrade the database to the given Alembic revision.
+
+    Args:
+        args: The parsed command line; uses revision.
+    """
     from pathlib import Path
     
     from alembic import command
@@ -32,13 +44,27 @@ def cmd_migrate(args: argparse.Namespace) -> None:
     print(f"database migrated to {args.revision}")
 
 def cmd_checks(args: argparse.Namespace) -> None:
-    """Print each discovered check with its module."""
+    """Print each discovered check with its module.
+
+    Args:
+        args: The parsed command line. Unused.
+    """
     from transect.checks import REGISTRY
     for name, cls in sorted(REGISTRY.items()):
         print(f"{name:<10} ({cls.__module__})")
 
 def positive_int(value: str) -> int:
-    """Argparse type for a whole number above zero."""
+    """Argparse type for a whole number above zero.
+
+    Args:
+        value: The option's value as typed.
+
+    Returns:
+        The number.
+
+    Raises:
+        argparse.ArgumentTypeError: If 'value' isn't a whole number, or is below 1.
+    """
     try:
         number = int(value)
     except ValueError:
@@ -48,14 +74,28 @@ def positive_int(value: str) -> int:
     return number
 
 def key_name(value: str) -> str:
-    """Argparse type for a key name: non-empty and fits api_keys.name."""
+    """Argparse type for a key name: non-empty and fits api_keys.name.
+
+    Args:
+        value: The name as typed.
+
+    Returns:
+        The name, without surrounding whitespace.
+
+    Raises:
+        argparse.ArgumentTypeError: If the name is empty or longer than 64 characters.
+    """
     value = value.strip()
     if not 1 <= len(value) <= 64:
         raise argparse.ArgumentTypeError("must be 1 to 64 characters")
     return value
 
 def cmd_keys_create(args: argparse.Namespace) -> None:
-    """Create an API key and print its token, which can't be shown again."""
+    """Create an API key and print its token, which can't be shown again.
+
+    Args:
+        args: The parsed command line; uses name.
+    """
     from transect.auth import create_api_key
     from transect.db import new_session
     with new_session() as db:
@@ -64,7 +104,11 @@ def cmd_keys_create(args: argparse.Namespace) -> None:
     print(token)  # alone on stdout, so it can be piped or captured
 
 def cmd_keys_list(args: argparse.Namespace) -> None:
-    """Print API keys with their creation and last-use times (UTC). Revoked keys only with --all."""
+    """Print API keys with their creation and last-use times (UTC). Revoked keys only with --all.
+
+    Args:
+        args: The parsed command line; uses all.
+    """
     from transect.db import ApiKey, new_session
     with new_session() as db:
         query = db.query(ApiKey).order_by(ApiKey.id)
@@ -78,7 +122,14 @@ def cmd_keys_list(args: argparse.Namespace) -> None:
               f"{f'{key.revoked_at:%Y-%m-%d %H:%M:%S}' if key.revoked_at else '-'}")
 
 def cmd_keys_revoke(args: argparse.Namespace) -> None:
-    """Revoke an API key. The row is kept so its ID is never reused."""
+    """Revoke an API key. The row is kept so its ID is never reused.
+
+    Args:
+        args: The parsed command line; uses id.
+
+    Raises:
+        SystemExit: If there's no active key with that ID.
+    """
     from sqlalchemy import func
 
     from transect.db import ApiKey, new_session
@@ -91,7 +142,11 @@ def cmd_keys_revoke(args: argparse.Namespace) -> None:
     print(f"revoked key {args.id}")
 
 def main() -> None:
-    """Parse the command line and run the chosen subcommand."""
+    """Parse the command line and run the chosen subcommand.
+
+    Raises:
+        SystemExit: If the command line is invalid, or required settings are missing or invalid.
+    """
     parser = argparse.ArgumentParser(prog="transect", description="host monitoring service")
     # no defaults here, so an option left out doesn't override TRANSECT_LOG_* from the environment or .env
     parser.add_argument("--log-level", choices=["debug", "info", "warning", "error"], help="default: info")
@@ -114,7 +169,7 @@ def main() -> None:
                        help="keep this many days (default: TRANSECT_RESULTS_RETENTION_DAYS, or 30)")
     prune.set_defaults(func=cmd_results_prune)
 
-    migrate = sub.add_parser("migrate", help="create or upgrade the config database schema")
+    migrate = sub.add_parser("migrate", help="create or upgrade the database schema")
     migrate.add_argument("revision", nargs="?", default="head", help="target revision (default: head)")
     migrate.set_defaults(func=cmd_migrate)
 

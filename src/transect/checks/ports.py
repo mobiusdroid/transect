@@ -19,7 +19,14 @@ class PortsConfig(BaseModel):
     @field_validator("ports")
     @classmethod
     def _sorted_and_unique(cls, ports: list[int]) -> list[int]:
-        """Store each port once, in order, however the client listed them."""
+        """Store each port once, in order, however the client listed them.
+
+        Args:
+            ports: The ports as the client listed them.
+
+        Returns:
+            The ports, sorted, without duplicates.
+        """
         return sorted(set(ports))
 
 async def connect(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
@@ -29,6 +36,18 @@ async def connect(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.S
     does on the standard event loop. That keeps the reason for each address; otherwise a dual-stack
     host hides "refused" in a generic OSError. all_errors itself can't be used: uvloop, which uvicorn
     runs the API on when it's installed, rejects it with a TypeError.
+
+    Args:
+        host: A DNS name or IP address.
+        port: The TCP port.
+
+    Returns:
+        The open connection's reader and writer.
+
+    Raises:
+        socket.gaierror: If the host's name can't be resolved.
+        ExceptionGroup: If no address accepted the connection, with each address's OSError.
+        OSError: If the lookup returned no addresses.
     """
     loop = asyncio.get_running_loop()
     addresses = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)  # a failed lookup raises gaierror
@@ -44,7 +63,20 @@ async def connect(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.S
     raise ExceptionGroup("create_connection failed", errors)
 
 async def probe(host: str, port: int, timeout: float) -> dict:
-    """Try one TCP connection and describe the outcome. A failed DNS lookup is raised, since it isn't about this port."""
+    """Try one TCP connection and describe the outcome.
+
+    Args:
+        host: A DNS name or IP address.
+        port: The TCP port.
+        timeout: Seconds to wait for the connection.
+
+    Returns:
+        {"port": port, "open": True, "connect_ms": ...} if the connection was accepted, otherwise
+        {"port": port, "open": False, "reason": ...}.
+
+    Raises:
+        socket.gaierror: If the host's name can't be resolved, since that isn't about this port.
+    """
     started = time.perf_counter()
     try:
         _, writer = await asyncio.wait_for(connect(host, port), timeout)
@@ -65,6 +97,14 @@ class PortsCheck(Check):
     Config = PortsConfig
 
     async def run(self, host, config):
-        """Probe every port at once, so the run takes about one timeout however many ports are listed."""
+        """Probe every port at once, so the run takes about one timeout however many ports are listed.
+
+        Args:
+            host: A DNS name or IP address.
+            config: The ports to try and the timeout for each.
+
+        Returns:
+            {"ports": [...]}, with one probe result per port, in port order.
+        """
         ports = await asyncio.gather(*(probe(host, port, config.timeout) for port in config.ports))
         return CheckResult(results={"ports": ports})

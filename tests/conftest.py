@@ -21,7 +21,13 @@ class TestSettings(BaseSettings):
 
 
 def test_database_url():
-    """A separate database from development's; created on first use."""
+    """Return the test database's URL, from TRANSECT_TEST_DATABASE_URL.
+
+    A separate database from development's; created on first use.
+
+    Returns:
+        The URL. Exits pytest if the variable isn't set.
+    """
     try:
         return make_url(TestSettings().test_database_url.get_secret_value())
     except ValidationError:
@@ -29,7 +35,13 @@ def test_database_url():
 
 
 def run_alembic(engine, action, revision):
-    """Run an alembic command ('upgrade' or 'downgrade') against 'engine' instead of DATABASE_URL."""
+    """Run an alembic command against 'engine' instead of DATABASE_URL.
+
+    Args:
+        engine: The test database's engine.
+        action: upgrade or downgrade.
+        revision: The revision to migrate to.
+    """
     with engine.begin() as connection:
         config = Config(ALEMBIC_INI)
         config.attributes["connection"] = connection
@@ -63,7 +75,7 @@ def engine():
 
 @pytest.fixture
 def migrate(engine):
-    """Run alembic against the test database: migrate("downgrade", "base"), migrate("upgrade", "head")."""
+    """A function that runs alembic against the test database, given an action and revision such as ("upgrade", "head")."""
     return lambda action, revision: run_alembic(engine, action, revision)
 
 

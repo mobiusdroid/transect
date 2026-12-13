@@ -19,6 +19,7 @@ from transect.checks.status_code import StatusConfig
     ({"scheme": "https"}, "192.0.2.1", "https://192.0.2.1/"),
 ])
 def test_url_for(config, host, url):
+    """url_for builds the URL from the scheme, port, path and host, with brackets around IPv6 addresses."""
     assert StatusConfig(**config).url_for(host) == url
 
 @pytest.mark.parametrize("config, message", [
@@ -30,5 +31,6 @@ def test_url_for(config, host, url):
     ({"scheme": "https", "path": "health"}, "should match pattern"),
 ])
 def test_rejects_invalid_config(config, message):
+    """StatusConfig rejects an unknown scheme, a port that doesn't imply one, out-of-range ports and relative paths."""
     with pytest.raises(ValidationError, match=re.escape(message)):
         StatusConfig(**config)

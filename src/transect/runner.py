@@ -31,7 +31,14 @@ class CheckRun(BaseModel):
 
 
 def _path(loc: tuple) -> str:
-    """Turn a pydantic error location into a path like results.a[1].b."""
+    """Turn a pydantic error location into a path like results.a[1].b.
+
+    Args:
+        loc: The location from one of pydantic's errors.
+
+    Returns:
+        The path, without the union tags pydantic adds inside JsonValue.
+    """
     path = ""
     for part in loc:
         if part in _UNION_TAGS:
@@ -45,7 +52,14 @@ def _path(loc: tuple) -> str:
     return path
 
 def describe(e: ValidationError) -> str:
-    """One line for all problems, e.g. 'CheckResult: results.a[1].b: <pydantic's message>, got bytes'."""
+    """Describe all of a validation error's problems on one line.
+
+    Args:
+        e: The validation error.
+
+    Returns:
+        The model's name and each problem, e.g. 'CheckResult: results.a[1].b: <pydantic's message>, got bytes'.
+    """
     problems = "; ".join(
         f"{_path(err['loc'])}: {err['msg'].lower()}, got {type(err['input']).__name__}"
         for err in e.errors()
@@ -55,7 +69,15 @@ def describe(e: ValidationError) -> str:
 def validate_result(result: object) -> CheckResult:
     """Ensure a check returned a JSON-safe CheckResult of a sane size.
 
-    Raises InvalidResult for a wrong type or size, ValidationError for non-JSON contents.
+    Args:
+        result: What the check's run method returned.
+
+    Returns:
+        The result, validated again in case it was changed after it was built.
+
+    Raises:
+        InvalidResult: If 'result' isn't a CheckResult, or its JSON is over MAX_RESULT_BYTES.
+        ValidationError: If 'results' holds something that isn't JSON.
     """
     if not isinstance(result, CheckResult):
         raise InvalidResult(f"check returned {type(result).__name__}, expected CheckResult")
@@ -66,7 +88,17 @@ def validate_result(result: object) -> CheckResult:
     return result
 
 async def run_check(host_id: int, host: str, cls: type[Check], config: dict) -> CheckRun:
-    """Run one check once. Never raises: any failure is returned as a CheckRun with 'error' set."""
+    """Run one check once. Never raises: any failure is returned as a CheckRun with 'error' set.
+
+    Args:
+        host_id: The host's ID.
+        host: The host's name.
+        cls: The check to run.
+        config: The check's stored config, validated against cls.Config before the run.
+
+    Returns:
+        The run, with the check's results or why it failed.
+    """
     started_at = datetime.now(UTC)
     started = time.perf_counter()
     try:
@@ -84,7 +116,17 @@ async def run_check(host_id: int, host: str, cls: type[Check], config: dict) -> 
                     duration_ms=duration_ms, results=result.results, error=result.error)
 
 async def run_configured_check(host_id: int, host: str, check_name: str, config: dict) -> CheckRun:
-    """Run a check configured on a host. Never raises: a check whose module was removed is returned as an error."""
+    """Run a check configured on a host. Never raises: a check whose module was removed is returned as an error.
+
+    Args:
+        host_id: The host's ID.
+        host: The host's name.
+        check_name: The check's name, looked up in REGISTRY.
+        config: The check's stored config.
+
+    Returns:
+        The run, with the check's results or why it failed.
+    """
     cls = REGISTRY.get(check_name)
     if cls is None:
         return CheckRun(host_id=host_id, host=host, check_name=check_name, started_at=datetime.now(UTC),

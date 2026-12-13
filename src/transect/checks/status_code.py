@@ -22,7 +22,14 @@ class StatusConfig(BaseModel):
 
     @model_validator(mode="after")
     def _scheme_or_port(self):
-        """Fill in the scheme from port 80 or 443, and reject configs that leave the scheme unknown."""
+        """Fill in the scheme from port 80 or 443, and reject configs that leave the scheme unknown.
+
+        Returns:
+            The config, with its scheme set.
+
+        Raises:
+            ValueError: If neither scheme nor port is set, or the port doesn't imply a scheme.
+        """
         if self.scheme is None:
             if self.port is None:
                 raise ValueError("set scheme (http or https), port, or both")
@@ -33,7 +40,14 @@ class StatusConfig(BaseModel):
         return self
 
     def url_for(self, host: str) -> str:
-        """Build the URL to request for 'host', leaving out the port when it's the scheme's default."""
+        """Build the URL to request for 'host', leaving out the port when it's the scheme's default.
+
+        Args:
+            host: A DNS name or IP address.
+
+        Returns:
+            The URL, such as https://example.com/health or http://[::1]:8080/.
+        """
         if ":" in host:  # IPv6 addresses need brackets in a URL
             host = f"[{host}]"
         port = "" if self.port in (None, DEFAULT_PORTS[self.scheme]) else f":{self.port}"
@@ -45,7 +59,19 @@ class StatusCheck(Check):
     Config = StatusConfig
 
     async def run(self, host, config):
-        """GET the URL built from 'host' and 'config'. 4xx and 5xx responses are results, not errors."""
+        """GET the URL built from 'host' and 'config'. 4xx and 5xx responses are results, not errors.
+
+        Args:
+            host: A DNS name or IP address.
+            config: Where to send the request, and how long to wait.
+
+        Returns:
+            {"status_code": ...}, the response's status code.
+
+        Raises:
+            httpx.HTTPError: If no response arrived, such as a refused connection or a timeout; the runner
+                records it as the run's error.
+        """
         async with httpx.AsyncClient(timeout=config.timeout, follow_redirects=config.follow_redirects) as c:
             r = await c.get(config.url_for(host))
         return CheckResult(results={"status_code": r.status_code})

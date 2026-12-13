@@ -31,12 +31,26 @@ bearer = HTTPBearer(auto_error=False, description="An API key from `transect key
 
 
 def hash_secret(secret: str) -> str:
-    """Return the hex SHA-256 of a key's secret, as stored in api_keys.secret_hash."""
+    """Hash a key's secret the way api_keys.secret_hash stores it.
+
+    Args:
+        secret: The secret part of a token.
+
+    Returns:
+        The hex SHA-256 of 'secret'.
+    """
     return hashlib.sha256(secret.encode()).hexdigest()
 
 
 def parse_token(token: str) -> tuple[int, str] | None:
-    """Split tsk_<key_id>_<secret> into (key_id, secret), or return None if it isn't in that form."""
+    """Split an API key token into its key ID and secret.
+
+    Args:
+        token: The bearer token, expected as tsk_<key_id>_<secret>.
+
+    Returns:
+        (key_id, secret), or None if the token isn't in that form.
+    """
     prefix, _, rest = token.partition("_")
     key_id, _, secret = rest.partition("_")  # the secret may itself contain '_'
     if prefix != PREFIX or not (key_id.isascii() and key_id.isdigit()) or len(key_id) > 18 or not secret:
@@ -45,7 +59,15 @@ def parse_token(token: str) -> tuple[int, str] | None:
 
 
 def create_api_key(db: Session, name: str) -> tuple[ApiKey, str]:
-    """Create a key and return it with its token. The token can't be recovered later."""
+    """Create an API key.
+
+    Args:
+        db: The session to save the key with. It's committed.
+        name: What the key is for, such as grafana or ci.
+
+    Returns:
+        The saved key and its token. Only a hash of the secret is stored, so the token can't be recovered later.
+    """
     secret = secrets.token_urlsafe(32)
     key = ApiKey(name=name, secret_hash=hash_secret(secret))
     db.add(key)
@@ -60,8 +82,28 @@ def require_api_key(request: Request,
     """Return the request's API key, or raise 401. Records the time of use, to within LAST_USED_RESOLUTION.
 
     Logs the key ID on rejection, never the token.
+
+    Args:
+        request: The request being authenticated, for the log lines.
+        credentials: The bearer token from the Authorization header, or None if there isn't one.
+        db: The request's session.
+
+    Returns:
+        The key the token belongs to.
+
+    Raises:
+        HTTPException: 401 if the token is missing, malformed, unknown, wrong or revoked.
     """
     def reject(reason: str, key_id: int | None = None) -> HTTPException:
+        """Log why a token was rejected and build the 401 to raise.
+
+        Args:
+            reason: Why the token was rejected, for the log.
+            key_id: The token's key ID, if it got far enough to have one.
+
+        Returns:
+            The 401, for the caller to raise. Every reason gets the same response, so clients can't tell them apart.
+        """
         log.warning("api key rejected", extra={"fields": {
             "reason": reason, "key_id": key_id, "method": request.method, "path": request.url.path,
             "client": request.client.host if request.client else None,
@@ -94,6 +136,10 @@ def record_use(db: Session, key: ApiKey) -> None:
 
     Checking the loaded value first means most requests never write. The UPDATE repeats the check so
     concurrent requests that all saw a stale value change the row once, not once each.
+
+    Args:
+        db: The session to write with. It's committed if the time is updated.
+        key: The key that was used.
     """
     now = datetime.now(UTC)
     stale = now - LAST_USED_RESOLUTION

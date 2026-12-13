@@ -21,7 +21,14 @@ _TOKEN = re.compile(r"\b(tsk_\d+_)[A-Za-z0-9_-]+")
 
 
 def redact(text: str) -> str:
-    """Mask the secret in any API key token in 'text', keeping the key ID so the key can still be identified."""
+    """Mask the secret in any API key token in 'text', keeping the key ID so the key can still be identified.
+
+    Args:
+        text: Formatted log output.
+
+    Returns:
+        'text' with each token's secret replaced by [REDACTED].
+    """
     return _TOKEN.sub(r"\1[REDACTED]", text)
 
 
@@ -29,6 +36,9 @@ class RedactingFormatter(logging.Formatter):
     """Wrap another formatter and redact API key tokens from its output.
 
     A backstop: keys are only accepted in the Authorization header, which nothing logs, but a client may still put one in a URL, which uvicorn's access log records.
+
+    Args:
+        inner: The formatter whose output to redact.
     """
 
     def __init__(self, inner: logging.Formatter):
@@ -37,11 +47,30 @@ class RedactingFormatter(logging.Formatter):
 
     @override
     def format(self, record: logging.LogRecord) -> str:
+        """Format the record with the inner formatter, then redact it.
+
+        Args:
+            record: The record to format.
+
+        Returns:
+            The formatted record, with API key secrets masked.
+        """
         return redact(self.inner.format(record))
 
 
 def redacting_formatter(inner: dict) -> RedactingFormatter:
-    """logging.config factory: build the formatter that 'inner' describes, the same way, and wrap it."""
+    """Build a RedactingFormatter from a logging.config formatter spec.
+
+    logging.config calls this factory, through "()". It builds the formatter that 'inner' describes, the
+    same way logging.config would, and wraps it.
+
+    Args:
+        inner: The spec of the formatter to wrap: "()" names its factory, as a dotted name or a callable,
+            and the other keys are the factory's arguments.
+
+    Returns:
+        The wrapping formatter.
+    """
     inner = dict(inner)
     factory = inner.pop("()")
     if isinstance(factory, str):
@@ -54,6 +83,14 @@ class JsonFormatter(logging.Formatter):
 
     @override
     def format(self, record: logging.LogRecord) -> str:
+        """Format a record as one line of JSON.
+
+        Args:
+            record: The record to format.
+
+        Returns:
+            A JSON object with ts, level, logger and msg, plus each key in the record's 'fields'.
+        """
         entry = {
             "ts": datetime.fromtimestamp(record.created, UTC).isoformat(),
             "level": record.levelname.lower(),
@@ -69,6 +106,14 @@ class TextFormatter(logging.Formatter):
 
     @override
     def format(self, record: logging.LogRecord) -> str:
+        """Format a record as one line of text.
+
+        Args:
+            record: The record to format.
+
+        Returns:
+            The local time, level and message, then each field that isn't None as key=value.
+        """
         line = f"{datetime.fromtimestamp(record.created):%H:%M:%S}  {record.levelname:<7}  {record.getMessage()}"
         fields = {k: v for k, v in getattr(record, "fields", {}).items() if v is not None}
         if fields:
@@ -80,6 +125,9 @@ class ResultsAsJsonFormatter(logging.Formatter):
     """Format check results (the RESULTS_LOGGER logger) as JSON, and everything else with 'inner'.
 
     Results are data for log shippers to parse, so they stay JSON even when the other logs are text.
+
+    Args:
+        inner: The formatter for everything other than check results.
     """
 
     def __init__(self, inner: logging.Formatter):
@@ -89,6 +137,14 @@ class ResultsAsJsonFormatter(logging.Formatter):
 
     @override
     def format(self, record: logging.LogRecord) -> str:
+        """Format a check result as JSON, and any other record with the inner formatter.
+
+        Args:
+            record: The record to format.
+
+        Returns:
+            The formatted record.
+        """
         return (self.json if record.name == RESULTS_LOGGER else self.inner).format(record)
 
 
@@ -100,6 +156,12 @@ def setup_logging(level: str = "info", file: str | None = None, fmt: str = "json
     JSON, whatever 'fmt' is.
 
     transect.* logs are written through a background thread so writes never block the event loop.
+
+    Args:
+        level: The lowest level of transect.* logs to write, such as info.
+        file: Write transect.* logs to this file, or None for stderr.
+        fmt: json or text.
+        results: Log check results.
     """
     handler = logging.handlers.WatchedFileHandler(file) if file else logging.StreamHandler()
     handler.setFormatter(RedactingFormatter(JsonFormatter() if fmt == "json"
@@ -125,7 +187,11 @@ def setup_logging(level: str = "info", file: str | None = None, fmt: str = "json
 
 
 def setup_logging_from_settings(settings: Settings) -> None:
-    """Configure logging from TRANSECT_LOG_LEVEL, TRANSECT_LOG_FILE, TRANSECT_LOG_FORMAT and TRANSECT_LOG_RESULTS."""
+    """Configure logging from TRANSECT_LOG_LEVEL, TRANSECT_LOG_FILE, TRANSECT_LOG_FORMAT and TRANSECT_LOG_RESULTS.
+
+    Args:
+        settings: The settings to read them from.
+    """
     setup_logging(settings.log_level, settings.log_file, settings.log_format, settings.log_results)
 
 
@@ -133,6 +199,12 @@ def uvicorn_log_config(fmt: str = "json") -> dict:
     """Return uvicorn's default logging config, using JsonFormatter unless 'fmt' is text.
 
     Every formatter is wrapped in RedactingFormatter, since the access log records request URLs.
+
+    Args:
+        fmt: json or text.
+
+    Returns:
+        A logging.config dict, for uvicorn.run's log_config.
     """
     from uvicorn.config import LOGGING_CONFIG
     config = copy.deepcopy(LOGGING_CONFIG)

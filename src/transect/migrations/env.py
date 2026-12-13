@@ -17,17 +17,7 @@ target_metadata = Base.metadata
 
 
 def run_migrations_offline() -> None:
-    """Run migrations in 'offline' mode.
-
-    This configures the context with just a URL
-    and not an Engine, though an Engine is acceptable
-    here as well.  By skipping the Engine creation
-    we don't even need a DBAPI to be available.
-
-    Calls to context.execute() here emit the given string to the
-    script output.
-
-    """
+    """Write the migrations' SQL to stdout instead of running it, for `alembic upgrade --sql`."""
     context.configure(
         url=get_settings().database_url.get_secret_value(),
         target_metadata=target_metadata,
@@ -40,11 +30,9 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    """Run migrations in 'online' mode.
+    """Run the migrations against the database.
 
-    In this scenario we need to create an Engine
-    and associate a connection with the context.
-
+    Uses the connection tests pass in config.attributes, or otherwise connects to TRANSECT_DATABASE_URL.
     """
     connection = config.attributes.get("connection")  # tests pass their own database
     if connection is not None:
@@ -57,6 +45,11 @@ def run_migrations_online() -> None:
 
 
 def _run_with(connection) -> None:
+    """Run the pending migrations on 'connection' in one transaction.
+
+    Args:
+        connection: An open connection to the database to migrate.
+    """
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
