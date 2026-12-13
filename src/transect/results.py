@@ -54,7 +54,6 @@ def save_runs(db: Session, runs: list[CheckRun]) -> None:
                 _insert(db, [run])
             except (DataError, IntegrityError) as e:
                 db.rollback()
-                # saving again can't fix bad data (e.g. a \u0000 in a string, which Postgres rejects)
                 log.error("result rejected by the database; not saved", extra={"fields": {
                     "host_id": run.host_id, "check_name": run.check_name, "error": describe(e)}})
 
@@ -68,7 +67,6 @@ def _insert(db: Session, runs: list[CheckRun]) -> None:
     """
     rows = [{"host_id": r.host_id, "check_name": r.check_name, "started_at": r.started_at,
              "duration_ms": r.duration_ms, "results": r.results, "error": r.error} for r in runs]
-    # two runs of one check on one host that start in the same microsecond: keep the first, don't fail
     db.execute(insert(SavedResult).on_conflict_do_nothing(), rows)
     db.commit()
 

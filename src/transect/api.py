@@ -443,7 +443,7 @@ def health(db: DB):
     Returns:
         {"status": "ok"}. If the database can't be reached, database_unavailable answers 503 instead.
     """
-    db.execute(select(1))  # if the database can't be reached, database_unavailable makes this a 503
+    db.execute(select(1))
     return {"status": "ok"}
 
 
@@ -474,14 +474,11 @@ def get_hosts(db: DB):
     Returns:
         The active hosts.
     """
-    # without an ORDER BY, Postgres returns rows in whatever order it finds them, which changes as rows are updated
     return db.scalars(select(Host).where(Host.deleted_at.is_(None)).order_by(Host.id)).all()
 
 @api.post("/hosts", response_model=HostResponse, status_code=201)
 def create_host(body: HostCreate, db: DB):
     """Create a new host (a DNS name or IP address). URLs and host:port are rejected with 422.
-
-    \f
 
     Args:
         body: The host to add, already normalized by HostCreate.
@@ -500,7 +497,7 @@ def create_host(body: HostCreate, db: DB):
     db.add(host)
     try:
         db.commit()
-    except IntegrityError:  # another request added the same host after the check above
+    except IntegrityError:
         db.rollback()
         raise host_conflict(find_active_host_id(db, body.host)) from None
     db.refresh(host)
@@ -510,8 +507,6 @@ def create_host(body: HostCreate, db: DB):
 def delete_host(host_id: int, db: DB):
     """Soft-delete a host and its checks by the host's ID. The rows are kept so IDs are never reused.
 
-    \f
-
     Args:
         host_id: The host's ID.
         db: The request's session.
@@ -519,9 +514,8 @@ def delete_host(host_id: int, db: DB):
     Raises:
         HTTPException: 404 if the host doesn't exist or was already deleted.
     """
-    host = get_active_host(db, host_id, lock=True)  # waits for any PUT on its checks to finish
+    host = get_active_host(db, host_id, lock=True)
     host.deleted_at = func.now()
-    # in the same transaction, so nothing that reads host_checks sees active checks on a deleted host
     db.execute(update(HostCheck)
                .where(HostCheck.host_id == host_id, HostCheck.deleted_at.is_(None))
                .values(deleted_at=func.now()))
@@ -533,8 +527,6 @@ def delete_host(host_id: int, db: DB):
 @api.get("/hosts/{host_id}/checks", response_model=list[HostCheckResponse])
 def get_host_checks(host_id: int, db: DB):
     """List a host's checks. Checks whose module was removed are included with available=false.
-
-    \f
 
     Args:
         host_id: The host's ID.
@@ -552,8 +544,6 @@ def get_host_checks(host_id: int, db: DB):
 @api.get("/hosts/{host_id}/checks/{check_name}", response_model=HostCheckResponse)
 def get_host_check(host_id: int, check_name: str, db: DB):
     """Return one of a host's checks. A check whose module was removed is returned with available=false.
-
-    \f
 
     Args:
         host_id: The host's ID.
@@ -574,8 +564,6 @@ def put_host_check(host_id: int, check_name: str, body: Annotated[CheckPut, Body
                    db: DB, response: Response):
     """Add a check to a host, or replace its settings. Returns 201 if created, 200 if replaced.
 
-    \f
-
     Args:
         host_id: The host's ID.
         check_name: The check to add or replace; it must be installed.
@@ -590,7 +578,6 @@ def put_host_check(host_id: int, check_name: str, body: Annotated[CheckPut, Body
         HTTPException: 404 if the check isn't installed, or the host doesn't exist or was deleted.
         RequestValidationError: If the config isn't valid for the check (a 422).
     """
-    # validate before taking the lock, so a bad request never holds it
     cls = REGISTRY.get(check_name)
     if cls is None:
         raise HTTPException(status_code=404, detail=f"Unknown check: {check_name}")
@@ -598,11 +585,8 @@ def put_host_check(host_id: int, check_name: str, body: Annotated[CheckPut, Body
         config = cls.Config.model_validate(body.config, extra="forbid")
     except ValidationError as e:
         errors = e.errors(include_url=False, include_context=False)
-        # located under the request body, as FastAPI does for errors it finds itself
         raise RequestValidationError([{**err, "loc": ("body", "config", *err["loc"])} for err in errors]) from None
 
-    # locked, so two PUTs to this host can't both see no row and both insert one, and a host deleted
-    # meanwhile can't be left with an active check
     get_active_host(db, host_id, lock=True)
     check = db.get(HostCheck, (host_id, check_name))
     created = check is None or check.deleted_at is not None
@@ -620,8 +604,6 @@ def put_host_check(host_id: int, check_name: str, body: Annotated[CheckPut, Body
 def delete_host_check(host_id: int, check_name: str, db: DB):
     """Stop running a check on a host. Works even if the check's module was removed; results history is kept.
 
-    \f
-
     Args:
         host_id: The host's ID.
         check_name: The check's name.
@@ -630,7 +612,7 @@ def delete_host_check(host_id: int, check_name: str, db: DB):
     Raises:
         HTTPException: 404 if the host or the check isn't there.
     """
-    get_active_host(db, host_id, lock=True)  # every change to a host's checks holds its lock, see get_active_host
+    get_active_host(db, host_id, lock=True)
     check = get_active_check(db, host_id, check_name)
     check.deleted_at = func.now()
     db.commit()
@@ -641,8 +623,6 @@ async def run_host_checks(host_id: int, db: DB, save: Save = False):
     """Run every check on a host once, right now, at the same time. With save=true, the results are saved.
 
     Failed checks still return 200, with 'error' set, and are saved too. Checks whose module was removed are included as errors. With save=true, returns 503 if the results couldn't be saved.
-
-    \f
 
     Args:
         host_id: The host's ID.
@@ -662,8 +642,6 @@ async def run_host_check(host_id: int, check_name: str, db: DB, save: Save = Fal
     """Run one of a host's checks once, right now. With save=true, the result is saved.
 
     A failed check still returns 200, with 'error' set, and is saved too, as is a check whose module was removed. With save=true, returns 503 if the result couldn't be saved.
-
-    \f
 
     Args:
         host_id: The host's ID.
@@ -690,8 +668,6 @@ def get_host_results(host_id: int, params: Annotated[ResultsQuery, Depends()], d
 
     Results are saved by the run endpoints when called with save=true.
 
-    \f
-
     Args:
         host_id: The host's ID.
         params: The time range, limit and cursor.
@@ -716,8 +692,6 @@ def get_host_check_results(host_id: int, check_name: str, params: Annotated[Resu
     """List a host's saved results for one check. History is kept after the check is deleted.
 
     Times and ordering work as for all of a host's results. An unknown check name returns an empty list.
-
-    \f
 
     Args:
         host_id: The host's ID.

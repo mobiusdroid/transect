@@ -72,11 +72,11 @@ def curl_commands(method: str, path: str, operation: dict, models: dict) -> list
     Returns:
         One command per named body example, or a single command.
     """
-    auth = "security" in operation  # FastAPI lists the bearer scheme on routes that require a key
+    auth = "security" in operation
     content = operation.get("requestBody", {}).get("content", {}).get("application/json")
     if content is None:
         return [curl_command(method, path, auth=auth)]
-    if "examples" in content:  # named after the check they configure, see check_examples
+    if "examples" in content:
         return [curl_command(method, path.replace("{check_name}", name), example["value"], auth=auth)
                 for name, example in content["examples"].items()]
     model = models.get(content["schema"].get("$ref", "").rsplit("/", 1)[-1], {})

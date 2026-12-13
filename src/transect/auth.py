@@ -21,12 +21,10 @@ from transect.db import ApiKey, get_db
 
 PREFIX = "tsk"
 
-# last_used_at is only written when it's older than this, so most requests don't need a write lock
 LAST_USED_RESOLUTION = timedelta(seconds=60)
 
 log = logging.getLogger(__name__)
 
-# auto_error=False so a missing header gets the same 401 and log line as a bad key
 bearer = HTTPBearer(auto_error=False, description="An API key from `transect keys create`")
 
 

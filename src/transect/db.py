@@ -34,7 +34,7 @@ def get_engine() -> Engine:
         The engine, the same one on every call.
     """
     url = get_settings().database_url.get_secret_value()
-    return create_engine(url, pool_pre_ping=True)  # pre-ping replaces connections a DB restart broke
+    return create_engine(url, pool_pre_ping=True)
 
 
 @cache
@@ -72,7 +72,7 @@ def get_db() -> Generator[Session]:
 class Base(DeclarativeBase):
     """Declarative base for the ORM models."""
     type_annotation_map: ClassVar[dict] = {
-        datetime: DateTime(timezone=True),  # timestamptz: stored as UTC, returned timezone-aware
+        datetime: DateTime(timezone=True),
         dict: JSONB,
     }
 
@@ -87,7 +87,6 @@ class Host(Base):
     """
     __tablename__ = "hosts"
     __table_args__ = (
-        # a host name is unique among active hosts; a deleted host can be added again
         Index("uq_hosts_active_host", "host", unique=True, postgresql_where="deleted_at IS NULL"),
     )
     id: Mapped[int] = mapped_column(Identity(), primary_key=True)

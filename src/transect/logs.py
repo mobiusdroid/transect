@@ -174,8 +174,7 @@ def setup_logging(level: str = "info", file: str | None = None, fmt: str = "json
     app_log = logging.getLogger("transect")
     app_log.setLevel(level.upper())
     app_log.handlers[:] = [logging.handlers.QueueHandler(q)]
-    app_log.propagate = False  # keep transect.* out of the root handler below
-    # a level above CRITICAL turns results off; callers check isEnabledFor, so they don't build records for nothing
+    app_log.propagate = False
     logging.getLogger(RESULTS_LOGGER).setLevel(logging.INFO if results else logging.CRITICAL + 1)
 
     other = logging.StreamHandler()

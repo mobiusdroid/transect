@@ -107,7 +107,7 @@ async def run_check(host_id: int, host: str, cls: type[Check], config: dict) -> 
         result = validate_result(result)
     except TimeoutError:
         result = CheckResult(error=f"timed out after {CHECK_TIMEOUT}s")
-    except ValidationError as e:  # bad stored config, or a bad CheckResult built inside or after run()
+    except ValidationError as e:
         result = CheckResult(error=f"ValidationError: {describe(e)}")
     except Exception as e: # noqa: BLE001 - a check module can raise anything; report it as a failed run
         result = CheckResult(error=f"{type(e).__name__}: {e}")

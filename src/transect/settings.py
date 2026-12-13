@@ -26,10 +26,8 @@ class Settings(BaseSettings):
             (transect.logs.RESULTS_LOGGER), before it's saved.
     """
 
-    # an empty variable counts as unset, so TRANSECT_LOG_FILE= means stderr rather than a file named ""
     model_config = SettingsConfigDict(env_prefix="TRANSECT_", env_file=".env", extra="ignore", env_ignore_empty=True)
 
-    # SecretStr keeps the password out of reprs, so it can't leak through a printed settings object or traceback
     database_url: SecretStr
     results_retention_days: int = Field(default=30, gt=0)
 

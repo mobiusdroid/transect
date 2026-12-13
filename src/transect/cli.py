@@ -14,7 +14,7 @@ def cmd_api(args: argparse.Namespace) -> None:
         args: The parsed command line; uses host, port and reload.
     """
     import uvicorn
-    settings = get_settings()  # fail now with a clear message, not on the first request
+    settings = get_settings()
     uvicorn.run("transect.api:app", host=args.host, port=args.port, reload=args.reload,
                 log_config=uvicorn_log_config(settings.log_format))
 
@@ -101,7 +101,7 @@ def cmd_keys_create(args: argparse.Namespace) -> None:
     with new_session() as db:
         key, token = create_api_key(db, args.name)
         print(f"created key {key.id} ({key.name}); store this token now, it can't be shown again:", file=sys.stderr)
-    print(token)  # alone on stdout, so it can be piped or captured
+    print(token)
 
 def cmd_keys_list(args: argparse.Namespace) -> None:
     """Print API keys with their creation and last-use times (UTC). Revoked keys only with --all.
@@ -148,7 +148,6 @@ def main() -> None:
         SystemExit: If the command line is invalid, or required settings are missing or invalid.
     """
     parser = argparse.ArgumentParser(prog="transect", description="host monitoring service")
-    # no defaults here, so an option left out doesn't override TRANSECT_LOG_* from the environment or .env
     parser.add_argument("--log-level", choices=["debug", "info", "warning", "error"], help="default: info")
     parser.add_argument("--log-file", help="write logs to this file instead of stderr")
     parser.add_argument("--log-format", choices=["text", "json"], help="default: json")
@@ -189,8 +188,6 @@ def main() -> None:
     revoke.set_defaults(func=cmd_keys_revoke)
 
     args = parser.parse_args()
-    # through the environment, which overrides .env and reaches the API's workers, where logging is set up;
-    # before anything calls get_settings, which caches what it reads
     for name in ("level", "file", "format"):
         if (value := getattr(args, f"log_{name}")) is not None:
             os.environ[f"TRANSECT_LOG_{name.upper()}"] = value
