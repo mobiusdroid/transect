@@ -1,6 +1,6 @@
 # transect
 
-[![ci](https://github.com/mobiusdroid/transect/actions/workflows/ci.yml/badge.svg)](https://github.com/mobiusdroid/transect/actions/workflows/ci.yml)
+[![ci](https://github.com/mobiusdroid/transect/actions/workflows/ci.yaml/badge.svg)](https://github.com/mobiusdroid/transect/actions/workflows/ci.yaml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.15%2B-blue)
 [![MIT license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
