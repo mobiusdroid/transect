@@ -1,5 +1,7 @@
 # transect
 
+This project is WIP and currently in alpha phase. Release will come soon.
+
 Transect is a REST API-driven host monitoring framework. You add hosts, assign checks to them, run the checks and read their saved results, all through the API. Check modules are pluggable and return JSON results.
 
 Included checks:
