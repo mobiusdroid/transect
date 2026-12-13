@@ -1,5 +1,9 @@
 # transect
 
+[![ci](https://github.com/mobiusdroid/transect/actions/workflows/ci.yml/badge.svg)](https://github.com/mobiusdroid/transect/actions/workflows/ci.yml)
+![Python 3.11+](https://img.shields.io/badge/python-3.15%2B-blue)
+[![MIT license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 This project is WIP and currently in alpha phase. Release will come soon.
 
 Transect is a REST API-driven host monitoring framework. You add hosts, assign checks to them, run the checks and read their saved results, all through the API. Check modules are pluggable and return JSON results.
