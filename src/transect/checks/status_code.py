@@ -61,17 +61,27 @@ class StatusCheck(Check):
     async def run(self, host, config):
         """GET the URL built from 'host' and 'config'. 4xx and 5xx responses are results, not errors.
 
+        Only the status line and headers are read. Each response is closed before its body arrives, so a
+        host sending a huge or endless body can't fill the API's memory or hold the check open.
+
         Args:
             host: A DNS name or IP address.
-            config: Where to send the request, and how long to wait.
+            config: Where to send the request, how long to wait, and whether to follow redirects.
 
         Returns:
-            {"status_code": ...}, the response's status code.
+            {"status_code": ...}, the final response's status code.
 
         Raises:
-            httpx.HTTPError: If no response arrived, such as a refused connection or a timeout; the runner
-                records it as the run's error.
+            httpx.HTTPError: If no response arrived, such as a refused connection or a timeout, or there
+                were more than max_redirects redirects; the runner records it as the run's error.
         """
-        async with httpx.AsyncClient(timeout=config.timeout, follow_redirects=config.follow_redirects) as c:
-            r = await c.get(config.url_for(host))
-        return CheckResult(results={"status_code": r.status_code})
+        async with httpx.AsyncClient(timeout=config.timeout) as c:
+            request = c.build_request("GET", config.url_for(host))
+            # redirects are followed here rather than by httpx, which downloads each redirect's whole body
+            for _ in range(c.max_redirects + 1):
+                response = await c.send(request, stream=True)
+                await response.aclose()
+                if not (config.follow_redirects and response.next_request):
+                    return CheckResult(results={"status_code": response.status_code})
+                request = response.next_request
+            raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)

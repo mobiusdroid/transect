@@ -1,9 +1,14 @@
+import asyncio
 import re
 
+import httpx
 import pytest
 from pydantic import ValidationError
 
-from transect.checks.status_code import StatusConfig
+from transect.checks.status_code import StatusCheck, StatusConfig
+
+# far more than a check should ever download; the server never sends it
+ENDLESS = 10**12
 
 
 @pytest.mark.parametrize("config, host, url", [
@@ -34,3 +39,45 @@ def test_rejects_invalid_config(config, message):
     """StatusConfig rejects an unknown scheme, a port that doesn't imply one, out-of-range ports and relative paths."""
     with pytest.raises(ValidationError, match=re.escape(message)):
         StatusConfig(**config)
+
+
+async def check_against(routes: dict[str, str], **config) -> dict:
+    r"""Run the check against a local server whose responses never send their body.
+
+    Args:
+        routes: The status line and extra headers to answer each path with, e.g.
+            {"/": "302 Found\r\nLocation: /final", "/final": "200 OK"}.
+        **config: StatusConfig fields besides scheme and port.
+
+    Returns:
+        The check's results.
+    """
+    async def respond(reader, writer):
+        """Send the headers for the requested path, promising a huge body, then wait for the client to close."""
+        path = (await reader.readuntil(b"\r\n\r\n")).split(b" ")[1].decode()
+        writer.write(f"HTTP/1.1 {routes[path]}\r\nContent-Length: {ENDLESS}\r\n\r\n".encode())
+        await writer.drain()
+        await reader.read()  # returns once the check closes the connection
+        writer.close()
+
+    server = await asyncio.start_server(respond, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        config = StatusConfig(scheme="http", port=port, timeout=2, **config)
+        return (await StatusCheck().run("127.0.0.1", config)).results
+
+def test_does_not_download_the_body():
+    """The status code is returned without waiting for the body."""
+    assert asyncio.run(check_against({"/": "200 OK"})) == {"status_code": 200}
+
+@pytest.mark.parametrize("follow_redirects, status_code", [(True, 200), (False, 302)])
+def test_does_not_download_redirect_bodies(follow_redirects, status_code):
+    """Redirects are followed, or not, without waiting for any response's body."""
+    routes = {"/": "302 Found\r\nLocation: /final", "/final": "200 OK"}
+    results = asyncio.run(check_against(routes, follow_redirects=follow_redirects))
+    assert results == {"status_code": status_code}
+
+def test_too_many_redirects():
+    """A redirect loop stops after httpx's redirect limit."""
+    with pytest.raises(httpx.TooManyRedirects):
+        asyncio.run(check_against({"/": "302 Found\r\nLocation: /"}))
